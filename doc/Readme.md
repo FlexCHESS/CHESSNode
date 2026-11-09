@@ -24,6 +24,8 @@ Digital twins are virtual representations of assets which are synchronised, with
 They can provide information related to the capabilities of the assets to provide flexibility, such as flexible energy capacity and degradation and cost efficiency for use in order to provide flexibility.
 In this manner they play a key role in supporting efficient flexibility provision in hybrid energy storage systems in which different types of assets are possible to utilise in a combined manner.
 
+![Alt text](DT3DView.png)
+
 More details can be found in:
 
 https://github.com/FlexCHESS/CHESSNode/blob/master/doc/DigitalTwinPaper.pdf
