@@ -1266,6 +1266,8 @@ namespace IO.Swagger.Controllers
                         Double[,] costforlevel = new Double[10,2];
                         Double[,] capacityforlevel  = new Double[10,2];
                         Double[,] carbonforlevel = new Double[10,2];
+                        Double[,] riskforlevel = new Double[10,2];
+                        
                         String costunit = "";
                         String carbonunit = "";
                         Double factor = 1000;
@@ -1285,15 +1287,16 @@ namespace IO.Swagger.Controllers
                                 
                                 if ( status.status.ToLower().Contains("discharge"))
                                 {
-                                    capacityforlevel[status.priority,0] += status.capacityEnd;
-                                    costforlevel[status.priority,0] += status.cycleCost * status.capacityEnd  / factor;
-                                    carbonforlevel[status.priority,0] += status.cycleCarbon * status.capacityEnd / factor;
+                                    capacityforlevel[status.priority,0] += currentCapacity;
+                                    costforlevel[status.priority,0] += status.cycleCost * currentCapacity  / factor;
+                                    carbonforlevel[status.priority,0] += status.cycleCarbon * currentCapacity / factor;
+                                    riskforlevel[status.priority,0] += status.probability;
                                 } else 
                                 {
-                                    capacityforlevel[status.priority,1] += status.capacityEnd;
-                                    costforlevel[status.priority,1] += status.cycleCost * status.capacityEnd / factor;
-                                    carbonforlevel[status.priority,1] += status.cycleCarbon * status.capacityEnd / factor;
-                                    
+                                    capacityforlevel[status.priority,1] += currentCapacity;
+                                    costforlevel[status.priority,1] += status.cycleCost * currentCapacity / factor;
+                                    carbonforlevel[status.priority,1] += status.cycleCarbon * currentCapacity / factor;
+                                    riskforlevel[status.priority,1] += status.probability;
                                 }
                                 
                             }
@@ -1301,23 +1304,29 @@ namespace IO.Swagger.Controllers
                         String costin = "\"name\":\"costin\", \"unit\":\"" + costunit + "\", \"value\":[";
                         String carbonin = "\"name\":\"carbonin\", \"unit\":\"" + carbonunit + "\", \"value\":[";
                         String capacityin = "\"name\":\"capacityin\", \"unit\":\"Wh\", \"value\":[";
+                        String riskin = "\"name\":\"riskin\", \"unit\":\"\", \"value\":[";
+
                         for (int level =0; level<10; level++)
                         {
                                 costin += costforlevel[level,1].ToString() + ",";
                                 carbonin += carbonforlevel[level,1].ToString() + ",";
                                 capacityin += capacityforlevel[level,1].ToString() + ",";
+                                riskin += riskforlevel[level,1].ToString() + ",";
                         }
                         String costout = "\"name\":\"costout\", \"unit\":\"" + costunit + "\", \"value\":[";
                         String carbonout = "\"name\":\"carbonout\", \"unit\":\"" + carbonunit + "\", \"value\":[";
                         String capacityout = "\"name\":\"capacityout\", \"unit\":\"Wh\", \"value\":[";
+                        String riskout = "\"name\":\"riskout\", \"unit\":\"\", \"value\":[";
+
                         for (int level =0; level<10; level++)
                          {
                                 costout += costforlevel[level,0].ToString() + ",";
                                 carbonout += carbonforlevel[level,0].ToString() + ",";
                                 capacityout += capacityforlevel[level,0].ToString() + ",";
+                                riskout += riskforlevel[level,0].ToString() + ",";
                          }
 
-                        result += "{\"Objective\":\"" + optionIn.objective + "\", \"Option\":\"" + optionIn.option + "\", \"KPI\":[{" + costin.Trim(',') + "]}, {"+ carbonin.Trim(',')+"]}, {"+ capacityin.Trim(',')+"]}, {" + costout.Trim(',') + "]}, {"+ carbonout.Trim(',')+"]}, {"+ capacityout.Trim(',')+"]}], \"CHESS\":" + chessstatus + "},";
+                        result += "{\"Objective\":\"" + optionIn.objective + "\", \"Option\":\"" + optionIn.option + "\", \"KPI\":[{" + costin.Trim(',') + "]}, {"+ carbonin.Trim(',')+"]}, {"+ capacityin.Trim(',')+"]}, {"+ riskin.Trim(',')+"]}, {" + costout.Trim(',') + "]}, {"+ carbonout.Trim(',')+"]}, {"+ capacityout.Trim(',')+"]},{"+ riskout.Trim(',')+"]}], \"CHESS\":" + chessstatus + "},";
                     }
 
                 // todo - aggregate the input schedules and pass to the optimier
@@ -1335,6 +1344,7 @@ namespace IO.Swagger.Controllers
             public IoT.Services.ChessStatus Entry;
             public Boolean IsDischarge;
             public Double Remaining;
+            public Double Capacity;
             public Double CostPerWh;
             public Double Used;
             // Period range (inclusive) within which this resource may be allocated - defaults to
@@ -1375,7 +1385,8 @@ namespace IO.Swagger.Controllers
                 cycleCost = template.cycleCost,
                 cycleCarbon = template.cycleCarbon,
                 cycleCostUnit = template.cycleCostUnit,
-                cycleCarbonUnit = template.cycleCarbonUnit
+                cycleCarbonUnit = template.cycleCarbonUnit,
+                probability = template.probability
             };
         }
 
@@ -1586,17 +1597,19 @@ namespace IO.Swagger.Controllers
             // 2) Flatten into individually dispatchable resources, cheapest cost-per-Wh first.
             List<FlexResource> dischargeResources = new List<FlexResource>();
             List<FlexResource> chargeResources = new List<FlexResource>();
+
             foreach (CHESSStatus chess in css)
             {
                 if (chess.status == null) continue;
                 foreach (IoT.Services.ChessStatus entry in chess.status)
                 {
-                    if (entry.priority >= 10 || entry.capacityEnd <= 0) continue;
+                    if (entry.priority >= 10 || Double.Parse(entry.capacity) <= 0) continue;
                     FlexResource r = new FlexResource
                     {
                         ChessId = chess.id,
                         Entry = entry,
-                        Remaining = entry.capacityEnd,
+                        Capacity = Double.Parse(entry.capacity),                        
+                        Remaining =  Double.Parse(entry.capacity),
                         CostPerWh = CostPerWh(entry),
                         IsDischarge = entry.status != null && entry.status.ToLower().Contains("discharge")
                     };
@@ -1606,10 +1619,39 @@ namespace IO.Swagger.Controllers
             dischargeResources = dischargeResources.OrderBy(r => r.CostPerWh).ToList();
             chargeResources = chargeResources.OrderBy(r => r.CostPerWh).ToList();
 
-            // 3) Shave every period where forecast demand exceeds the limit using the cheapest
-            //    available discharge capacity first, then replenish the energy used during the
-            //    cheapest-tariff periods that still have headroom under the limit.
+       
             var allocation = AllocateDayAhead(body.Demand, body.Tariff, periodHours, limit, dischargeResources, chargeResources);
+            while (true)
+            {
+                
+               limit -= 5000;
+                
+                // 3) Shave every period where forecast demand exceeds the limit using the cheapest
+                //    available discharge capacity first, then replenish the energy used during the
+                //    cheapest-tariff periods that still have headroom under the limit.
+              
+                foreach (FlexResource fr in dischargeResources) 
+                {
+                    fr.Remaining = fr.Capacity;
+                    fr.Used = 0;
+                    fr.Allocations = new List<(Int32, Double)>();
+                }
+                foreach (FlexResource fr in chargeResources)  
+                {
+                    fr.Remaining = fr.Capacity;
+                    fr.Used = 0;
+                    fr.Allocations = new List<(Int32, Double)>();
+                }
+                var nextAllocation = AllocateDayAhead(body.Demand, body.Tariff, periodHours, limit, dischargeResources, chargeResources);
+                Console.WriteLine("Cost " + nextAllocation.TotalCost);
+                if (nextAllocation.TotalCost < allocation.TotalCost && limit > 5000)
+                {
+                    allocation = nextAllocation;
+                    
+                } else break;
+                
+
+            }
 
             // 4) Build the concrete per-CHESS schedule from the allocations above, merging
             //    consecutive periods allocated to the same resource into a single window.
@@ -1631,6 +1673,8 @@ namespace IO.Swagger.Controllers
                     Cost = body.Tariff[t] / 1000.0 * allocation.GridImport[t]
                 };
 
+
+
             DayAheadResult resultOut = new DayAheadResult
             {
                 Objective = objective,
@@ -1644,7 +1688,7 @@ namespace IO.Swagger.Controllers
                 Schedules = schedules.ToArray()
             };
 
-            Console.WriteLine("Day-ahead schedule computed - predicted cost " + allocation.TotalCost + " vs baseline " + allocation.BaselineCost);
+            Console.WriteLine("Day-ahead schedule computed - predicted cost " + allocation.TotalCost + " vs baseline " + allocation.BaselineCost + " limit " + limit);
 
             return Json(resultOut);
         }
