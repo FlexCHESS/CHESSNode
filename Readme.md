@@ -72,7 +72,6 @@ Adapters are not run standalone in production — they are deployed into a CHESS
 Before deploying a CHESS node, the following must already be available (see [1.1 Prerequisite installation from scratch](#11-prerequisite-installation-from-scratch) for full setup steps):
 
 - A Kubernetes-compatible cluster, e.g. K3S ([1.1.1](#111-aas-server--core-api-deployment))
-- [WSO2 API Manager](https://github.com/wso2/product-apim) instance, used to issue the application key (participant ID) and auth token for the node
 - [UUDEX server](https://github.com/pnnl/UUDEX/tree/main/server), backed by:
   - Postgres ([1.1.2](#112-postgres-for-both-api-manager-and-uudex-server))
   - RabbitMQ, deployed via the [RabbitMQ Cluster Operator](https://www.rabbitmq.com/kubernetes/operator/install-operator) ([1.1.3](#113-rabbitmq-for-uudex-server))
@@ -82,9 +81,9 @@ Before deploying a CHESS node, the following must already be available (see [1.1
 1.4 Prerequisite installation from scratch
 -------------------------------------------
 
-The CHESS node requires an API manager instance (https://github.com/wso2/product-apim) and UUDEX server (https://github.com/pnnl/UUDEX/tree/main/server) to connect to and manage the participants / client endpoints.
+The CHESS node requires an UUDEX server (https://github.com/pnnl/UUDEX/tree/main/server) to connect to and manage the participants / client endpoints.
 
-The application key (participant ID) for the CHESS node installation is obtained by registering a new application in the API manager (https://github.com/wso2/product-apim)  and obtaining the corresponding application key,  from the /devportal of the API manager or associated key manager (https://www.keycloak.org/).  The token is passed in the yaml file for the CHESS node core API deployment. 
+The application key (participant ID) for the CHESS node installation and authorization tokens are used for controlling access to API resources, based on role and scope.
 
 The  UUDEX server is deployed using the yaml file:
 
@@ -234,8 +233,8 @@ kubectl get nodes -o wide
 
 
 
-1.4.2	Postgres for both API manager and UUDEX server
-------------------------------------------------------
+1.4.2	Postgres for UUDEX server
+---------------------------------
 Postgres is installed using three yaml files. The first creates a persistent storage volume that is used for storing the data.
 ```
  kind: PersistentVolume
