@@ -45,6 +45,7 @@ export function AssetDetail({ capability, profile }: { capability: ChessCapabili
                   <th>Efficiency</th>
                   <th>Cycle cost</th>
                   <th>Cycle carbon</th>
+                  <th>Risk</th>
                 </tr>
               </thead>
               <tbody>
@@ -66,6 +67,7 @@ export function AssetDetail({ capability, profile }: { capability: ChessCapabili
                     <td>{(w.efficiency * 100).toFixed(0)}%</td>
                     <td>{w.cycleCost ? `${formatMoney(w.cycleCost, w.cycleCostUnit)}/kWh` : "—"}</td>
                     <td>{w.cycleCarbon ? `${w.cycleCarbon.toFixed(3)} ${w.cycleCarbonUnit}` : "—"}</td>
+                    <td>{(w.probability * 100).toFixed(0)}%</td>
                   </tr>
                 ))}
               </tbody>

@@ -98,6 +98,14 @@ capacity (each asset's available Wh and its per-cycle degradation cost), then gr
 2. replenishes the energy used during the cheapest-tariff periods that still have headroom
    under the limit.
 
+By default, only the *aggregate* total discharged across every asset is guaranteed to be
+recharged - it doesn't matter which asset's charge capacity supplies it, so one asset can end
+the day net-discharged so long as another asset's capacity made up the shortfall. Setting
+`BalanceAssets: true` in the request instead constrains each asset to its own books: its
+discharge usage is capped up front at `max(its own discharge capacity, its own charge capacity)`,
+and its charge resources only ever recharge that same asset's own discharge - so every asset's
+net charge and net discharge over the day end up equal, not just the fleet-wide total.
+
 The resulting per-asset schedule is POSTed to the EMS adapter's `/status/{id}` operation for
 each CHESS that was allocated capacity (unless `Dispatch` is set to `false`, which returns the
 computed plan without setting it). This is the same `/current` + `/status` pattern already used
@@ -114,6 +122,7 @@ Example request (24 hourly periods, a 5kW site import limit, and a day-ahead tar
   "PeriodHours": 1,
   "Recurrence": "daily",
   "Dispatch": true,
+  "BalanceAssets": false,
   "Options": [{
     "currentStatus":"available",
     "status":[{

@@ -1290,13 +1290,15 @@ namespace IO.Swagger.Controllers
                                     capacityforlevel[status.priority,0] += currentCapacity;
                                     costforlevel[status.priority,0] += status.cycleCost * currentCapacity  / factor;
                                     carbonforlevel[status.priority,0] += status.cycleCarbon * currentCapacity / factor;
-                                    riskforlevel[status.priority,0] += status.probability;
+                                    if (status.probability>0)
+                                        riskforlevel[status.priority,0] = (riskforlevel[status.priority,0] + status.probability)/2;
                                 } else 
                                 {
                                     capacityforlevel[status.priority,1] += currentCapacity;
                                     costforlevel[status.priority,1] += status.cycleCost * currentCapacity / factor;
                                     carbonforlevel[status.priority,1] += status.cycleCarbon * currentCapacity / factor;
-                                    riskforlevel[status.priority,1] += status.probability;
+                                    if (status.probability>0)
+                                        riskforlevel[status.priority,1] = (riskforlevel[status.priority,1] + status.probability)/2;
                                 }
                                 
                             }
@@ -1404,10 +1406,82 @@ namespace IO.Swagger.Controllers
         // periods that still have headroom under the limit, using the cheapest eligible charge
         // resource first. Mutates each resource's Remaining/Used/Allocations in place so the
         // caller can turn them into a concrete per-asset schedule afterwards.
+        //
+        // By default (balanceAssets = false), only the aggregate total discharged is guaranteed to
+        // be recharged - it doesn't matter which asset's charge capacity supplies it, so one
+        // asset's battery can end the day net-discharged so long as some other asset's capacity
+        // made up the difference. When balanceAssets is true, each asset's charge resources only
+        // ever recharge that same asset's own discharge, and its discharge usage is iteratively
+        // capped (see BalancedDischargeCap below) until every asset's net charge and net discharge
+        // over the day come out exactly equal.
         private (Double[] GridImport, Double[] Unserved, Double TotalCost, Double BaselineCost, Double ToReplenish) AllocateDayAhead(
             Double[] demand, Double[] tariff, Double periodHours, Double limit,
-            List<FlexResource> dischargeResources, List<FlexResource> chargeResources)
+            List<FlexResource> dischargeResources, List<FlexResource> chargeResources, Boolean balanceAssets = false)
         {
+            if (!balanceAssets)
+                return RunAllocationPass(demand, tariff, periodHours, limit, dischargeResources, chargeResources, null);
+
+            // Capping each asset's discharge at min(its own discharge capacity, its own charge
+            // capacity) isn't sufficient on its own - limited grid headroom in cheap-tariff periods
+            // can leave some of that capacity practically unreachable, so even a capacity-respecting
+            // discharge can still end the day short of fully recharged. So: run a pass, see how much
+            // each asset actually managed to recharge, and if any asset fell short, tighten its cap
+            // down to exactly that achieved amount and try again. Tightening one asset's cap only
+            // frees up headroom for others (never takes any away), so no asset's achievable recharge
+            // can get worse between iterations - this converges (bounded below by zero, and bounded
+            // in practice by the finite number of period/resource combinations that can bind).
+            Dictionary<String, Double> dischargeCapByAsset = dischargeResources
+                .GroupBy(r => r.ChessId ?? "").ToDictionary(g => g.Key, g => g.Sum(r => r.Capacity));
+            Dictionary<String, Double> chargeCapByAsset = chargeResources
+                .GroupBy(r => r.ChessId ?? "").ToDictionary(g => g.Key, g => g.Sum(r => r.Capacity));
+            Dictionary<String, Double> cap = dischargeCapByAsset.ToDictionary(
+                kv => kv.Key,
+                kv => Math.Min(kv.Value, chargeCapByAsset.TryGetValue(kv.Key, out Double chargeCap) ? chargeCap : 0));
+
+            const Double epsilonWh = 0.01;
+            var pass = RunAllocationPass(demand, tariff, periodHours, limit, dischargeResources, chargeResources, cap);
+            for (Int32 iteration = 0; iteration < 20; iteration++)
+            {
+                Dictionary<String, Double> usedDischargeByAsset = dischargeResources
+                    .GroupBy(r => r.ChessId ?? "").ToDictionary(g => g.Key, g => g.Sum(r => r.Used));
+                Dictionary<String, Double> usedChargeByAsset = chargeResources
+                    .GroupBy(r => r.ChessId ?? "").ToDictionary(g => g.Key, g => g.Sum(r => r.Used));
+
+                Boolean anyShortfall = false;
+                foreach (String assetId in usedDischargeByAsset.Keys)
+                {
+                    Double usedCharge = usedChargeByAsset.TryGetValue(assetId, out Double uc) ? uc : 0;
+                    if (usedDischargeByAsset[assetId] - usedCharge > epsilonWh)
+                    {
+                        cap[assetId] = usedCharge;
+                        anyShortfall = true;
+                    }
+                }
+                if (!anyShortfall) break;
+
+                foreach (FlexResource r in dischargeResources) { r.Remaining = r.Capacity; r.Used = 0; r.Allocations = new List<(Int32, Double)>(); }
+                foreach (FlexResource r in chargeResources) { r.Remaining = r.Capacity; r.Used = 0; r.Allocations = new List<(Int32, Double)>(); }
+                pass = RunAllocationPass(demand, tariff, periodHours, limit, dischargeResources, chargeResources, cap);
+            }
+
+            return pass;
+        }
+
+        // A single shave-then-replenish pass. `perAssetDischargeCap` is null for the default
+        // (unbalanced) aggregate-pool behaviour; otherwise it caps each asset's discharge usage and
+        // its charge resources only ever recharge that same asset's own discharge. The cap
+        // dictionary itself is read-only here (a working copy is decremented instead) so the same
+        // instance can be reused, and re-inspected, across repeated calls by the balancing loop above.
+        private (Double[] GridImport, Double[] Unserved, Double TotalCost, Double BaselineCost, Double ToReplenish) RunAllocationPass(
+            Double[] demand, Double[] tariff, Double periodHours, Double limit,
+            List<FlexResource> dischargeResources, List<FlexResource> chargeResources,
+            Dictionary<String, Double> perAssetDischargeCap)
+        {
+            Boolean balanced = perAssetDischargeCap != null;
+            Dictionary<String, Double> remainingBalancedDischargeCap = balanced
+                ? new Dictionary<String, Double>(perAssetDischargeCap)
+                : null;
+
             Int32 periods = demand.Length;
             Double[] gridImport = new Double[periods];
             Double[] unserved = new Double[periods];
@@ -1427,12 +1501,19 @@ namespace IO.Swagger.Controllers
                     if (deficitWh <= 0) break;
                     if (r.Remaining <= 0 || t < r.EligibleStart || t > r.EligibleEnd) continue;
                     Double use = Math.Min(deficitWh, r.Remaining);
+                    if (balanced)
+                    {
+                        Double cap = remainingBalancedDischargeCap.TryGetValue(r.ChessId ?? "", out Double c) ? c : 0;
+                        use = Math.Min(use, cap);
+                        if (use <= 0) continue;
+                    }
                     r.Remaining -= use;
                     r.Used += use;
                     r.Allocations.Add((t, use));
                     deficitWh -= use;
                     servedWh += use;
                     totalCost += use * r.CostPerWh;
+                    if (balanced) remainingBalancedDischargeCap[r.ChessId ?? ""] -= use;
                 }
 
                 Double importWh = baselineWh - servedWh;
@@ -1441,7 +1522,38 @@ namespace IO.Swagger.Controllers
                 totalCost += tariff[t] / 1000.0 * importWh;
             }
 
-            Double toReplenish = dischargeResources.Sum(r => r.Used);
+            // Non-balanced: a single shared pool - any charge resource may repay any asset's
+            // discharge. Balanced: one pool per asset, seeded with exactly what that asset used
+            // above, so its own charge resources can only ever recharge its own discharge.
+            Dictionary<String, Double> remainingToReplenishByAsset = balanced
+                ? dischargeResources.GroupBy(r => r.ChessId ?? "").ToDictionary(g => g.Key, g => g.Sum(r => r.Used))
+                : null;
+            Double toReplenish = balanced ? remainingToReplenishByAsset.Values.Sum() : dischargeResources.Sum(r => r.Used);
+
+            // Groups resources for the temporal ordering check below: per-asset when balanced (each
+            // asset's own charge must not run ahead of its own discharge), or a single shared ""
+            // bucket when not (the whole fleet's collective charge must not run ahead of the
+            // fleet's collective discharge) - same physical constraint either way, just pooled at a
+            // different granularity.
+            String GroupKey(FlexResource r) => balanced ? (r.ChessId ?? "") : "";
+
+            // Per-group, per-period discharge Wh from the shave phase above (fixed - phase 1 ran
+            // chronologically, and in balanced mode already bounded each discharge by that asset's
+            // remaining soc-like balance cap, so this is a valid "starts full, discharges down"
+            // trajectory on its own) and the charge Wh committed so far in this phase (grows as the
+            // loop below commits charges, in cheapest-tariff order rather than chronological
+            // order). Used to keep cumulative charge from ever running ahead of cumulative
+            // discharge at any period - not just by the end of the day - which is what "can't
+            // charge more than the available capacity before a discharge" actually requires.
+            Dictionary<String, Double[]> dischargeByPeriod = new Dictionary<String, Double[]>();
+            foreach (FlexResource r in dischargeResources)
+            {
+                String key = GroupKey(r);
+                if (!dischargeByPeriod.TryGetValue(key, out Double[] arr)) dischargeByPeriod[key] = arr = new Double[periods];
+                foreach (var (Period, Wh) in r.Allocations) arr[Period] += Wh;
+            }
+            Dictionary<String, Double[]> chargeByPeriod = new Dictionary<String, Double[]>();
+
             IEnumerable<Int32> cheapestPeriodsFirst = Enumerable.Range(0, periods)
                 .Where(t => demand[t] < limit)
                 .OrderBy(t => tariff[t]);
@@ -1454,12 +1566,36 @@ namespace IO.Swagger.Controllers
                 {
                     if (toReplenish <= 0 || headroomWh <= 0) break;
                     if (r.Remaining <= 0 || t < r.EligibleStart || t > r.EligibleEnd) continue;
-                    Double use = new[] { headroomWh, r.Remaining, toReplenish }.Min();
+                    Double assetCap = balanced
+                        ? (remainingToReplenishByAsset.TryGetValue(r.ChessId ?? "", out Double rem) ? rem : 0)
+                        : toReplenish;
+                    Double use = new[] { headroomWh, r.Remaining, toReplenish, assetCap }.Min();
+                    if (use > 0)
+                    {
+                        String key = GroupKey(r);
+                        if (!dischargeByPeriod.TryGetValue(key, out Double[] groupDischarge)) groupDischarge = new Double[periods];
+                        if (!chargeByPeriod.TryGetValue(key, out Double[] groupCharge)) chargeByPeriod[key] = groupCharge = new Double[periods];
+                        Double cumDischarge = 0, cumChargeExisting = 0;
+                        for (Int32 tt = 0; tt < periods; tt++)
+                        {
+                            cumDischarge += groupDischarge[tt];
+                            cumChargeExisting += groupCharge[tt];
+                            if (tt >= t)
+                            {
+                                Double slack = cumDischarge - (cumChargeExisting + use);
+                                if (slack < 0) use += slack;
+                            }
+                        }
+                        use = Math.Max(0, use);
+                    }
+                    if (use <= 0) continue;
                     r.Remaining -= use;
                     r.Used += use;
                     r.Allocations.Add((t, use));
                     headroomWh -= use;
                     toReplenish -= use;
+                    if (balanced) remainingToReplenishByAsset[r.ChessId ?? ""] -= use;
+                    chargeByPeriod[GroupKey(r)][t] += use;
                     chargedThisPeriod[t] += use;
                     gridImport[t] += use;
                     totalCost += use * r.CostPerWh;
@@ -1620,7 +1756,7 @@ namespace IO.Swagger.Controllers
             chargeResources = chargeResources.OrderBy(r => r.CostPerWh).ToList();
 
        
-            var allocation = AllocateDayAhead(body.Demand, body.Tariff, periodHours, limit, dischargeResources, chargeResources);
+            var allocation = AllocateDayAhead(body.Demand, body.Tariff, periodHours, limit, dischargeResources, chargeResources, body.BalanceAssets);
             while (true)
             {
                 
@@ -1642,7 +1778,7 @@ namespace IO.Swagger.Controllers
                     fr.Used = 0;
                     fr.Allocations = new List<(Int32, Double)>();
                 }
-                var nextAllocation = AllocateDayAhead(body.Demand, body.Tariff, periodHours, limit, dischargeResources, chargeResources);
+                var nextAllocation = AllocateDayAhead(body.Demand, body.Tariff, periodHours, limit, dischargeResources, chargeResources, body.BalanceAssets);
                 Console.WriteLine("Cost " + nextAllocation.TotalCost);
                 if (nextAllocation.TotalCost < allocation.TotalCost && limit > 5000)
                 {

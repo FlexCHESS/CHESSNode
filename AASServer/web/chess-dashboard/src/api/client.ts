@@ -98,13 +98,17 @@ export async function saveStatusProfile(
 }
 
 // Reproduces CHESSNetworkController.runPost's KPI aggregation for demo mode:
-// for every window with priority < 10, bucket capacity/cost/carbon by priority
-// level, split into "in" (charging) vs "out" (discharging).
+// for every window with priority < 10, bucket capacity/cost/carbon/risk by
+// priority level, split into "in" (charging) vs "out" (discharging). Risk is
+// the probability-weighted capacity - a stand-in for "likelihood of this
+// window's commitment not being honoured", combined the same way cost and
+// carbon are (summed per priority level).
 function simulateOptimiser(request: OptimiserRequest): OptimiserResponse {
   return request.Options.map((option) => {
     const costForLevel = Array.from({ length: 10 }, () => [0, 0]); // [out, in]
     const capacityForLevel = Array.from({ length: 10 }, () => [0, 0]);
     const carbonForLevel = Array.from({ length: 10 }, () => [0, 0]);
+    const riskForLevel = Array.from({ length: 10 }, () => [0, 0]);
     let costUnit = "";
     let carbonUnit = "";
 
@@ -119,6 +123,7 @@ function simulateOptimiser(request: OptimiserRequest): OptimiserResponse {
       capacityForLevel[w.priority][col] += w.capacityEnd;
       costForLevel[w.priority][col] += (w.cycleCost * w.capacityEnd) / factor;
       carbonForLevel[w.priority][col] += (w.cycleCarbon * w.capacityEnd) / factor;
+      riskForLevel[w.priority][col] += (w.probability * w.capacityEnd) / factor;
     }
 
     const series = (
@@ -132,9 +137,11 @@ function simulateOptimiser(request: OptimiserRequest): OptimiserResponse {
       series("costin", costUnit, 1, costForLevel),
       series("carbonin", carbonUnit, 1, carbonForLevel),
       series("capacityin", "Wh", 1, capacityForLevel),
+      series("riskin", "score", 1, riskForLevel),
       series("costout", costUnit, 0, costForLevel),
       series("carbonout", carbonUnit, 0, carbonForLevel),
       series("capacityout", "Wh", 0, capacityForLevel),
+      series("riskout", "score", 0, riskForLevel),
     ];
 
     const chess = demoStatusProfiles.filter((p) => p.id === option.option);
@@ -195,13 +202,21 @@ function buildDemoResources(profiles: ChessStatusProfile[]): { discharge: DemoFl
   return { discharge, charge };
 }
 
+// Mirrors CHESSNetworkController.AllocateDayAhead (see its comment for the full rationale).
+// By default (balanceAssets false), only the aggregate total discharged across every asset is
+// guaranteed to be recharged. When true, each asset's discharge usage is capped up front at
+// min(its own discharge capacity, its own charge capacity) - computed from `remaining` before any
+// allocation has mutated it, since a freshly-built resource list's `remaining` is its full
+// capacity - and its charge resources only ever recharge that same asset's own discharge, so net
+// charge and net discharge end up equal per asset, not just in aggregate.
 function allocateDayAhead(
   demand: number[],
   tariff: number[],
   periodHours: number,
   limit: number,
   dischargeResources: DemoFlexResource[],
-  chargeResources: DemoFlexResource[]
+  chargeResources: DemoFlexResource[],
+  balanceAssets = false
 ) {
   const periods = demand.length;
   const gridImport = new Array<number>(periods).fill(0);
@@ -209,6 +224,17 @@ function allocateDayAhead(
   const chargedThisPeriod = new Array<number>(periods).fill(0);
   let totalCost = 0;
   let baselineCost = 0;
+
+  const remainingBalancedDischargeCap = new Map<string, number>();
+  if (balanceAssets) {
+    const dischargeCapByAsset = new Map<string, number>();
+    for (const r of dischargeResources) dischargeCapByAsset.set(r.chessId, (dischargeCapByAsset.get(r.chessId) ?? 0) + r.remaining);
+    const chargeCapByAsset = new Map<string, number>();
+    for (const r of chargeResources) chargeCapByAsset.set(r.chessId, (chargeCapByAsset.get(r.chessId) ?? 0) + r.remaining);
+    for (const [chessId, dischargeCap] of dischargeCapByAsset) {
+      remainingBalancedDischargeCap.set(chessId, Math.min(dischargeCap, chargeCapByAsset.get(chessId) ?? 0));
+    }
+  }
 
   for (let t = 0; t < periods; t++) {
     const baselineWh = demand[t] * periodHours;
@@ -219,13 +245,19 @@ function allocateDayAhead(
     for (const r of dischargeResources) {
       if (deficitWh <= 0) break;
       if (r.remaining <= 0) continue;
-      const use = Math.min(deficitWh, r.remaining);
+      let use = Math.min(deficitWh, r.remaining);
+      if (balanceAssets) {
+        const cap = remainingBalancedDischargeCap.get(r.chessId) ?? 0;
+        use = Math.min(use, cap);
+        if (use <= 0) continue;
+      }
       r.remaining -= use;
       r.used += use;
       r.allocations.push({ period: t, wh: use });
       deficitWh -= use;
       servedWh += use;
       totalCost += use * r.costPerWh;
+      if (balanceAssets) remainingBalancedDischargeCap.set(r.chessId, (remainingBalancedDischargeCap.get(r.chessId) ?? 0) - use);
     }
 
     const importWh = baselineWh - servedWh;
@@ -234,7 +266,13 @@ function allocateDayAhead(
     totalCost += (tariff[t] / 1000) * importWh;
   }
 
-  let toReplenish = dischargeResources.reduce((sum, r) => sum + r.used, 0);
+  const remainingToReplenishByAsset = new Map<string, number>();
+  if (balanceAssets) {
+    for (const r of dischargeResources) remainingToReplenishByAsset.set(r.chessId, (remainingToReplenishByAsset.get(r.chessId) ?? 0) + r.used);
+  }
+  let toReplenish = balanceAssets
+    ? Array.from(remainingToReplenishByAsset.values()).reduce((sum, v) => sum + v, 0)
+    : dischargeResources.reduce((sum, r) => sum + r.used, 0);
   const cheapestPeriodsFirst = Array.from({ length: periods }, (_, t) => t)
     .filter((t) => demand[t] < limit)
     .sort((a, b) => tariff[a] - tariff[b]);
@@ -245,12 +283,15 @@ function allocateDayAhead(
     for (const r of chargeResources) {
       if (toReplenish <= 0 || headroomWh <= 0) break;
       if (r.remaining <= 0) continue;
-      const use = Math.min(headroomWh, r.remaining, toReplenish);
+      const assetCap = balanceAssets ? remainingToReplenishByAsset.get(r.chessId) ?? 0 : toReplenish;
+      const use = Math.min(headroomWh, r.remaining, toReplenish, assetCap);
+      if (use <= 0) continue;
       r.remaining -= use;
       r.used += use;
       r.allocations.push({ period: t, wh: use });
       headroomWh -= use;
       toReplenish -= use;
+      if (balanceAssets) remainingToReplenishByAsset.set(r.chessId, (remainingToReplenishByAsset.get(r.chessId) ?? 0) - use);
       chargedThisPeriod[t] += use;
       gridImport[t] += use;
       totalCost += use * r.costPerWh;
@@ -339,7 +380,7 @@ function simulateDayAhead(request: DayAheadRequest): DayAheadResult {
   const objective = request.Options?.[0]?.objective || "mincost";
 
   const { discharge, charge } = buildDemoResources(demoStatusProfiles);
-  const alloc = allocateDayAhead(request.Demand, request.Tariff, periodHours, limit, discharge, charge);
+  const alloc = allocateDayAhead(request.Demand, request.Tariff, periodHours, limit, discharge, charge, request.BalanceAssets);
   const schedules = buildDemoSchedules([...discharge, ...charge], periodHours, recurrence);
 
   if (request.Dispatch) {

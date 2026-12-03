@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import type { ChessCapability, ChessStatusProfile, ChessStatusWindow, Objective, OptimiserResultOption } from "../types";
 import { statusColor } from "../statusColors";
-import { formatWh } from "../lib/time";
+import { formatWh, OBJECTIVE_LABEL } from "../lib/time";
 import { runOptimiser, saveStatusProfile } from "../api/client";
 import { useSettings } from "../state/SettingsContext";
 import { KpiBreakdownChart } from "./KpiBreakdownChart";
@@ -102,6 +102,10 @@ export function PreferencesPanel({ capabilities, statusProfiles, selectedId, onS
                 <input type="radio" checked={objective === "carbon"} onChange={() => setObjective("carbon")} />
                 Minimise carbon
               </label>
+              <label>
+                <input type="radio" checked={objective === "risk"} onChange={() => setObjective("risk")} />
+                Minimise risk
+              </label>
             </div>
           </div>
         </div>
@@ -156,7 +160,7 @@ export function PreferencesPanel({ capabilities, statusProfiles, selectedId, onS
 
       {result && (
         <div className="card">
-          <div className="section-title">Optimiser preview - {objective === "cost" ? "cost-minimising" : "carbon-minimising"}</div>
+          <div className="section-title">Optimiser preview - {OBJECTIVE_LABEL[objective] ?? objective}</div>
           <KpiBreakdownChart result={result} />
         </div>
       )}

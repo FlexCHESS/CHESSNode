@@ -56,7 +56,7 @@ export interface ChessStatusProfile {
   dayahead?: number[];
 }
 
-export type Objective = "cost" | "carbon";
+export type Objective = "cost" | "carbon" | "risk";
 
 // Mirrors IoT.Services.OptionIn - one asset's proposed set of windows, submitted
 // to the optimiser or used to persist a new schedule.
@@ -81,7 +81,7 @@ export interface OptimiserRequest {
 // CHESSNetworkController.runPost): six named KPI series of 10 values (one per
 // priority level 0..9), plus the CHESS status profiles that were considered.
 export interface KpiSeries {
-  name: "costin" | "carbonin" | "capacityin" | "costout" | "carbonout" | "capacityout";
+  name: "costin" | "carbonin" | "capacityin" | "riskin" | "costout" | "carbonout" | "capacityout" | "riskout";
   unit: string;
   value: number[];
 }
@@ -102,10 +102,20 @@ export interface DayAheadRequest {
   Limits: Limit[]; // expects one entry named "maxpower" (Unit "W")
   Options: OptionIn[]; // Options[0].objective/option are echoed back; Status is ignored
   Demand: number[]; // forecast net demand before flexibility, one per period, in W
-  Tariff: number[]; // day-ahead price forecast, one per period, in currency/kWh
+  // Day-ahead price/intensity forecast, one per period. The Day-ahead tab feeds this with the
+  // current Ofgem price cap unit rate (currency/kWh, flat across all periods) from the
+  // UtilityPrices.co.uk API when "Minimise cost" is selected, or otherwise with the regional carbon
+  // intensity forecast (gCO2/kWh) from the National Grid ESO Carbon Intensity API - the
+  // Allocate/cost arithmetic below runs unmodified either way, yielding currency or gCO2.
+  Tariff: number[];
   PeriodHours: number;
   Recurrence: Recurrence | string;
   Dispatch: boolean;
+  // If true, each asset's net charge and net discharge over the day are constrained to be equal -
+  // whatever an asset discharges, only that same asset's own charge capacity may recharge it,
+  // rather than any charge capacity across the fleet. Default false: only the aggregate total
+  // discharged across every asset is guaranteed to be recharged.
+  BalanceAssets?: boolean;
 }
 
 // NOTE: DayAheadPeriod/DayAheadResult are plain POCOs (unlike OptimiserResultOption,
@@ -119,15 +129,15 @@ export interface DayAheadPeriod {
   demand: number; // W
   gridImport: number; // W, after flexibility is applied
   unserved: number; // W, demand above the limit that no resource could cover
-  tariff: number; // currency/kWh
-  cost: number; // currency, for this period's grid import
+  tariff: number; // echoes the request's Tariff[t] - currency/kWh or gCO2/kWh, see DayAheadRequest.Tariff
+  cost: number; // currency or gCO2, for this period's grid import (see DayAheadRequest.Tariff)
 }
 
 export interface DayAheadResult {
   objective: string;
   limit: number;
-  predictedCost: number;
-  baselineCost: number;
+  predictedCost: number; // currency or gCO2 - see DayAheadRequest.Tariff
+  baselineCost: number; // currency or gCO2 - see DayAheadRequest.Tariff
   unservedEnergy: number; // Wh
   unreplenishedEnergy: number; // Wh
   periodHours: number;
@@ -142,4 +152,11 @@ export interface ConnectionSettings {
   // The real API has no "list all capabilities" route (only /status does) -
   // live mode needs to know which CHESS ids to ask for individually.
   knownIds: string[];
+  // UK postcode area ("outward code" only, e.g. "RG10") used to look up the
+  // day-ahead regional carbon intensity forecast for the Day-ahead tab.
+  postcode: string;
+  // GB price-cap region slug (e.g. "london") used to look up the current
+  // Ofgem electricity price cap unit rate for the Day-ahead tab's
+  // "Minimise cost" objective.
+  region: string;
 }

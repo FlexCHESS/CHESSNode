@@ -8,6 +8,8 @@ const defaultSettings: ConnectionSettings = {
   baseUrl: "http://localhost:5000",
   token: "",
   knownIds: ["chess-battery-01", "chess-evcharger-04", "chess-heatpump-02"],
+  postcode: "",
+  region: "",
 };
 
 function load(): ConnectionSettings {

@@ -3,12 +3,13 @@ import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAx
 import type { OptimiserResultOption } from "../types";
 import { formatMoney, formatWh } from "../lib/time";
 
-type Metric = "capacity" | "cost" | "carbon";
+type Metric = "capacity" | "cost" | "carbon" | "risk";
 
 const METRIC_LABEL: Record<Metric, string> = {
   capacity: "Capacity",
   cost: "Degradation cost",
   carbon: "Cycle carbon",
+  risk: "Risk score",
 };
 
 function seriesFor(result: OptimiserResultOption, metric: Metric) {
@@ -42,11 +43,14 @@ export function KpiBreakdownChart({ result }: { result: OptimiserResultOption })
       costOut: sum("costout"),
       carbonIn: sum("carbonin"),
       carbonOut: sum("carbonout"),
+      riskIn: sum("riskin"),
+      riskOut: sum("riskout"),
     };
   }, [result]);
 
   const costUnit = result.KPI.find((k) => k.name === "costin")?.unit ?? "";
   const carbonUnit = result.KPI.find((k) => k.name === "carbonin")?.unit ?? "";
+  const riskUnit = result.KPI.find((k) => k.name === "riskin")?.unit ?? "";
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
@@ -67,6 +71,12 @@ export function KpiBreakdownChart({ result }: { result: OptimiserResultOption })
           <span className="label">Cycle carbon</span>
           <span className="value">
             {(totals.carbonIn + totals.carbonOut).toFixed(2)} {carbonUnit}
+          </span>
+        </div>
+        <div className="stat-tile">
+          <span className="label">Risk score</span>
+          <span className="value">
+            {(totals.riskIn + totals.riskOut).toFixed(2)} {riskUnit}
           </span>
         </div>
       </div>

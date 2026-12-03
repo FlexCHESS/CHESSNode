@@ -31,6 +31,12 @@ namespace IO.Swagger.Controllers
         // Recurrence label applied to the generated schedule entries (default: "daily")
         public String Recurrence { get; set; } = "daily";
 
+        // If true, each asset's net charge and net discharge over the day are constrained to be
+        // equal - whatever an asset discharges, only that same asset's own charge capacity may
+        // recharge it, rather than any charge capacity across the fleet. Default false: only the
+        // aggregate total discharged across every asset is guaranteed to be recharged.
+        public Boolean BalanceAssets { get; set; } = false;
+
         // If true (default), POST the resulting schedule to each affected CHESS via the EMS
         // adapter's /status/{id} operation. If false, only the computed plan is returned.
         public Boolean Dispatch { get; set; } = true;

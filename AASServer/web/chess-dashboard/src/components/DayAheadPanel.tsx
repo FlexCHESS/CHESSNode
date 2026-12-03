@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Area,
   Bar,
@@ -13,15 +13,27 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import type { ChessCapability, ChessStatusProfile, DayAheadResult, Objective, OptimiserResultOption } from "../types";
+import type {
+  ChessCapability,
+  ChessStatusProfile,
+  ChessStatusWindow,
+  DayAheadResult,
+  Objective,
+  OptimiserResultOption,
+} from "../types";
 import { useSettings } from "../state/SettingsContext";
 import { runDayAhead, runOptimiser } from "../api/client";
+import { fetchDayAheadCarbonIntensity, hourlyCarbonIntensity } from "../api/carbonIntensity";
+import { fetchRegionElectricityTariff, flatTariffCurve, regionLabel } from "../api/utilityPrices";
+import { fetchDayAheadTiTariff, hourlyTiTariff, type TiSupplierSource } from "../api/tariffInteroperability";
 import { aggregateOptimiserResults } from "../lib/kpi";
 import { mergeSchedulesByAsset } from "../lib/schedule";
-import { formatMoney, formatW } from "../lib/time";
+import { formatCarbon, formatMoney, formatW } from "../lib/time";
 import { DAY_AHEAD_PRESETS, DEFAULT_MAX_POWER_W, sumDayAheadDemand } from "../lib/dayAheadPresets";
 import { FlexibilityTimeline } from "./FlexibilityTimeline";
 import { KpiBreakdownChart } from "./KpiBreakdownChart";
+import { PostcodeModal } from "./PostcodeModal";
+import { RegionModal } from "./RegionModal";
 
 interface Props {
   capabilities: ChessCapability[];
@@ -29,20 +41,140 @@ interface Props {
   onDispatched: () => void;
 }
 
-function currencySymbol(value: number, unit: string): string {
-  return formatMoney(value, unit).replace(/[\d.,-]/g, "");
-}
+// The REC's Tariff Interoperability API (https://retailenergycode.co.uk/our-programmes/tariff-interoperability-project/)
+// is the standardised, multi-supplier successor to one-off APIs like Octopus's now-retired Agile
+// endpoint - but TI Phase 1a (public tariff pricing) isn't mandatory for suppliers until 18 Feb
+// 2027, and as of writing no supplier has a live, registered endpoint and no public sandbox exists
+// either (see ../api/tariffInteroperability.ts). So this points at a local mock shaped exactly like
+// the real spec, ready to repoint at a real `TiSupplierSource.baseUrl` once one goes live.
+const TI_MOCK_SOURCE: TiSupplierSource = { supplierMpid: "MOCK", baseUrl: "mock" };
+
+// Options[0].status is ignored server-side for /run/dayahead (see DayAheadRequest.Options in
+// types.ts) - the EMS adapter's own /current query (live) or demoStatusProfiles (demo) is what
+// actually supplies available flexibility. This placeholder set of windows just satisfies the
+// shared OptionIn shape; reused for every day-ahead call this panel makes, including the risk
+// scenario comparison below.
+const DAY_AHEAD_STATUS_TEMPLATE: ChessStatusWindow[] = [
+  {
+    status: "ForceCharge",
+    service: "all",
+    starttime: "02:00",
+    endtime: "06:00",
+    capacity: "1",
+    recurrence: "daily",
+    efficiency: 0,
+    priority: 0,
+    probability: 1,
+    capacityStart: 0,
+    capacityEnd: 1,
+    capacityMax: 1,
+    cycleCost: 0,
+    cycleCarbon: 0,
+    cycleCostUnit: "£/kWh",
+    cycleCarbonUnit: "g/kWh",
+  },
+  {
+    status: "ForceDischarge",
+    service: "all",
+    starttime: "07:15",
+    endtime: "11:15",
+    capacity: "1",
+    recurrence: "daily",
+    efficiency: 0,
+    priority: 0,
+    probability: 1,
+    capacityStart: 0,
+    capacityEnd: 1,
+    capacityMax: 1,
+    cycleCost: 0,
+    cycleCarbon: 0,
+    cycleCostUnit: "£/kWh",
+    cycleCarbonUnit: "g/kWh",
+  },
+  {
+    status: "ForceCharge",
+    service: "all",
+    starttime: "11:15",
+    endtime: "13:15",
+    capacity: "1",
+    recurrence: "daily",
+    efficiency: 0,
+    priority: 0,
+    probability: 1,
+    capacityStart: 0,
+    capacityEnd: 1,
+    capacityMax: 1,
+    cycleCost: 0,
+    cycleCarbon: 0,
+    cycleCostUnit: "£/kWh",
+    cycleCarbonUnit: "g/kWh",
+  },
+  {
+    status: "ForceDischarge",
+    service: "all",
+    starttime: "13:15",
+    endtime: "17:15",
+    capacity: "1",
+    recurrence: "daily",
+    efficiency: 0,
+    priority: 0,
+    probability: 1,
+    capacityStart: 0,
+    capacityEnd: 1,
+    capacityMax: 1,
+    cycleCost: 0,
+    cycleCarbon: 0,
+    cycleCostUnit: "£/kWh",
+    cycleCarbonUnit: "g/kWh",
+  },
+];
 
 export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Props) {
-  const { settings } = useSettings();
+  const { settings, setSettings } = useSettings();
   const [presetKey, setPresetKey] = useState<keyof typeof DAY_AHEAD_PRESETS>("weekday");
   const [maxPower, setMaxPower] = useState(DEFAULT_MAX_POWER_W);
   const [objective, setObjective] = useState<Objective>("cost");
   const [dispatch, setDispatch] = useState(false);
+  // When on, each asset's net charge and net discharge over the day are constrained to be equal -
+  // an asset only ever recharges from its own capacity, never another asset's. See
+  // CHESSNetworkController.AllocateDayAhead for the full rationale.
+  const [balanceAssets, setBalanceAssets] = useState(false);
   const [result, setResult] = useState<DayAheadResult | null>(null);
+  // Snapshot of the real (un-inflated) demand forecast at the moment `result` was computed - not
+  // the live `demand` value, which can drift afterwards (switching presets, the fleet forecast
+  // arriving/changing in live mode) and would otherwise desync the chart/impact figures below from
+  // what the displayed result was actually run against.
+  const [resultDemand, setResultDemand] = useState<number[] | null>(null);
   const [busy, setBusy] = useState<"none" | "run" | "kpi">("none");
   const [message, setMessage] = useState<{ text: string; error?: boolean } | null>(null);
   const [kpiResult, setKpiResult] = useState<OptimiserResultOption | null>(null);
+
+  const [postcodeModalOpen, setPostcodeModalOpen] = useState(false);
+  const [carbonForecast, setCarbonForecast] = useState<number[] | null>(null);
+  const [carbonBusy, setCarbonBusy] = useState(false);
+  const [carbonError, setCarbonError] = useState<string | null>(null);
+
+  const [regionModalOpen, setRegionModalOpen] = useState(false);
+  const [costTariff, setCostTariff] = useState<number[] | null>(null);
+  const [costPeriodLabel, setCostPeriodLabel] = useState<string | null>(null);
+  const [costBusy, setCostBusy] = useState(false);
+  const [costError, setCostError] = useState<string | null>(null);
+
+  // "Minimise cost" can source its tariff from the static Ofgem price cap (above) or from the
+  // Tariff Interoperability (TI) API preview below.
+  const [costSource, setCostSource] = useState<"static" | "ti">("static");
+
+  const [tiTariff, setTiTariff] = useState<number[] | null>(null);
+  const [tiBusy, setTiBusy] = useState(false);
+  const [tiError, setTiError] = useState<string | null>(null);
+
+  // "Minimise risk" adds two tools on top of the carbon-forecast-as-proxy-cost series every
+  // non-cost objective already uses: an overprovision factor (inflates the demand forecast by a
+  // safety margin before scheduling, hedging against the forecast itself being wrong) and an
+  // asset-unavailability impact comparison, computed entirely from the single schedule result
+  // already on screen - see `exclusionImpact` below.
+  const [overprovisionFactor, setOverprovisionFactor] = useState(1);
+  const [excludedAssetIds, setExcludedAssetIds] = useState<Set<string>>(new Set());
 
   const preset = DAY_AHEAD_PRESETS[presetKey];
 
@@ -55,14 +187,121 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
   const usingFleetDemand = fleetDemand !== null;
   const demand = fleetDemand ?? preset.demand;
 
+  // "Minimise cost" fetches either the static Ofgem price cap unit rate (currency/kWh, flat across
+  // all periods) for the chosen GB region, or a Tariff Interoperability API preview (mocked - see
+  // TI_MOCK_SOURCE above); any other objective instead uses the fetched day-ahead carbon intensity
+  // forecast (gCO2/kWh) for the chosen postcode.
+  const isCostMode = objective === "cost";
+  const isTiCost = isCostMode && costSource === "ti";
+  const isRiskMode = objective === "risk";
+  const activeSeries = isCostMode ? (costSource === "ti" ? tiTariff : costTariff) : carbonForecast;
+  const seriesName = isCostMode ? "Tariff" : "Carbon intensity";
+  const formatSeriesValue = (value: number) => (isCostMode ? formatMoney(value, "GBP") : formatCarbon(value));
+
+  // The overprovision factor only applies when minimising risk - every other objective schedules
+  // against the raw demand forecast unchanged.
+  const effectiveDemand = isRiskMode && overprovisionFactor !== 1 ? demand.map((d) => d * overprovisionFactor) : demand;
+
+  const assetLabel = (id: string) => capabilities.find((c) => c.id === id)?.identifier ?? id;
+
+  function toggleExcludedAsset(id: string) {
+    setExcludedAssetIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  async function loadCarbonForecast(postcode: string) {
+    setCarbonBusy(true);
+    setCarbonError(null);
+    try {
+      const periods = await fetchDayAheadCarbonIntensity(postcode);
+      setCarbonForecast(hourlyCarbonIntensity(periods));
+    } catch (err) {
+      setCarbonForecast(null);
+      setCarbonError((err as Error).message);
+    } finally {
+      setCarbonBusy(false);
+    }
+  }
+
+  async function loadCostTariff(region: string) {
+    setCostBusy(true);
+    setCostError(null);
+    try {
+      const tariff = await fetchRegionElectricityTariff(region);
+      setCostTariff(flatTariffCurve(tariff.unitRateGbpPerKwh));
+      setCostPeriodLabel(tariff.periodLabel);
+    } catch (err) {
+      setCostTariff(null);
+      setCostPeriodLabel(null);
+      setCostError((err as Error).message);
+    } finally {
+      setCostBusy(false);
+    }
+  }
+
+  async function loadTiTariff() {
+    setTiBusy(true);
+    setTiError(null);
+    try {
+      const periods = await fetchDayAheadTiTariff(TI_MOCK_SOURCE);
+      setTiTariff(hourlyTiTariff(periods));
+    } catch (err) {
+      setTiTariff(null);
+      setTiError((err as Error).message);
+    } finally {
+      setTiBusy(false);
+    }
+  }
+
+  // A result computed under one objective/tariff source reflects that combination's inputs - clear
+  // it on switch so a stale number is never shown re-labelled/re-formatted as a different unit, or
+  // left looking current when it was actually computed against the other tariff source.
+  useEffect(() => {
+    setResult(null);
+    setResultDemand(null);
+    setKpiResult(null);
+    setMessage(null);
+    setExcludedAssetIds(new Set());
+  }, [objective, costSource]);
+
+  // Re-fetch whenever the saved postcode/region changes (including on first mount, if one was
+  // already saved from a previous session).
+  useEffect(() => {
+    if (settings.postcode) loadCarbonForecast(settings.postcode);
+  }, [settings.postcode]);
+
+  useEffect(() => {
+    if (settings.region) loadCostTariff(settings.region);
+  }, [settings.region]);
+
+  // The TI preview has no postcode/region input - it's a single mocked supplier source - so just
+  // fetch it once the user switches to it.
+  useEffect(() => {
+    if (isTiCost) loadTiTariff();
+  }, [isTiCost]);
+
+  function savePostcode(postcode: string) {
+    setSettings({ ...settings, postcode });
+  }
+
+  function saveRegion(region: string) {
+    setSettings({ ...settings, region });
+  }
+
+  const showOverprovisionedDemand = isRiskMode && overprovisionFactor !== 1;
   const forecastRows = useMemo(
     () =>
       demand.map((d, h) => ({
         hour: `${String(h).padStart(2, "0")}:00`,
         Demand: d,
-        Tariff: preset.tariff[h],
+        ...(showOverprovisionedDemand ? { "Overprovisioned demand": effectiveDemand[h] } : {}),
+        [seriesName]: activeSeries ? activeSeries[h] : undefined,
       })),
-    [demand, preset]
+    [demand, effectiveDemand, showOverprovisionedDemand, activeSeries, seriesName]
   );
 
   const lookup = (id: string) => {
@@ -75,105 +314,120 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
     [result, capabilities]
   );
 
+  const costSeriesName = isCostMode ? "Cost" : "Carbon";
+
+  // "23:59" is how FormatHour/formatHourString render an end-of-day boundary that would
+  // otherwise be "24:00" (see CHESSNetworkController.FormatHour and client.ts's
+  // formatHourString) - treat it as exactly 24h so period-span arithmetic below doesn't come up
+  // one period short for a window that runs to the end of the day.
+  function parseHoursString(hhmm: string): number {
+    if (hhmm === "23:59") return 24;
+    const [h, m] = hhmm.split(":").map(Number);
+    return h + m / 60;
+  }
+
+  // Recomputes the impact of excluding one or more assets' flexibility from an already-computed
+  // result, entirely client-side - no extra API calls. Each asset's merged schedule windows carry
+  // the Wh they were allocated (`capacity`, the authoritative wire field - `capacityEnd` is only
+  // reliably populated in demo mode) and a start/end time; that Wh is assumed split evenly across
+  // the periods the window spans (allocation doesn't return a finer-grained per-period split for
+  // an individual asset). Removing a discharge window's Wh means that deficit reverts to grid
+  // import (adds back); removing a charge window's Wh means that replenishment demand disappears
+  // (subtracts).
+  //
+  // Under "Minimise risk" the schedule itself may have been computed against an inflated,
+  // overprovisioned demand curve (a safety margin, not a forecast of what will actually be drawn) -
+  // so `result.periods[].gridImport`/`.demand` reflect that inflated figure, not the real one. The
+  // net Wh benefit flexibility provided under that inflated run is still the right thing to carry
+  // forward (that's the whole point of scheduling extra margin), but unserved energy/cost need to
+  // be judged against what will actually be drawn - the real, un-inflated `demand` forecast -
+  // otherwise excluding an asset would compare against a demand figure nobody expects to see.
+  const exclusionImpact = useMemo(() => {
+    if (!result || excludedAssetIds.size === 0) return null;
+    const periodHours = result.periodHours || 1;
+    const periods = result.periods.length;
+    const deltaWh = new Array<number>(periods).fill(0);
+
+    for (const schedule of result.schedules) {
+      if (!excludedAssetIds.has(schedule.id)) continue;
+      for (const w of schedule.status) {
+        const startPeriod = Math.round(parseHoursString(w.starttime) / periodHours);
+        const endPeriodExclusive = Math.round(parseHoursString(w.endtime) / periodHours);
+        const count = Math.max(1, endPeriodExclusive - startPeriod);
+        const wh = Number(w.capacity) || 0;
+        const perPeriodWh = wh / count;
+        const sign = w.status.toLowerCase().includes("discharge") ? 1 : -1;
+        for (let t = startPeriod; t < endPeriodExclusive && t < periods; t++) {
+          if (t >= 0) deltaWh[t] += perPeriodWh * sign;
+        }
+      }
+    }
+
+    let predictedCost = 0;
+    let unservedEnergy = 0;
+    const periods_ = result.periods.map((p) => {
+      const scheduledDemandWh = p.demand * periodHours; // what the schedule actually ran against (may be inflated)
+      const realDemandWh = (resultDemand?.[p.period] ?? p.demand) * periodHours; // what will actually be drawn
+      const netFlexWh = scheduledDemandWh - p.gridImport * periodHours; // net Wh the schedule's flexibility removed from import
+      const gridImportWh = Math.max(0, realDemandWh - (netFlexWh - deltaWh[p.period]));
+      const gridImportW = gridImportWh / periodHours;
+      const unservedW = Math.max(0, gridImportW - result.limit);
+      const cost = (p.tariff / 1000) * gridImportWh;
+      predictedCost += cost;
+      unservedEnergy += unservedW * periodHours;
+      return { ...p, gridImport: gridImportW, unserved: unservedW, cost };
+    });
+
+    return { periods: periods_, predictedCost, unservedEnergy };
+  }, [result, excludedAssetIds, resultDemand]);
+
+  // `p.demand` echoes back whatever was actually sent as the request's Demand - under "Minimise
+  // risk" with an overprovision factor applied, that's the inflated curve, not what will actually
+  // be drawn. The chart should show the real forecast, so read it from the snapshot taken when
+  // this result was run (`resultDemand`), not the live `demand` value, which may have since drifted.
   const periodRows = useMemo(
     () =>
       result
-        ? result.periods.map((p) => ({
+        ? result.periods.map((p, i) => ({
             hour: `${String(p.period).padStart(2, "0")}:00`,
-            Demand: p.demand,
+            Demand: resultDemand?.[p.period] ?? p.demand,
             "Grid import": p.gridImport,
-            Cost: p.cost,
+            ...(exclusionImpact ? { "Grid import (selected unavailable)": exclusionImpact.periods[i].gridImport } : {}),
+            [costSeriesName]: p.cost,
           }))
         : [],
-    [result]
+    [result, costSeriesName, exclusionImpact, resultDemand]
   );
 
   async function handleRun() {
+    if (!activeSeries) {
+      setMessage({
+        text: isTiCost
+          ? "Click \"Refresh tariff\" to load the mocked TI preview before running."
+          : isCostMode
+          ? "Set a price-cap region to fetch the current tariff before running."
+          : "Set a postcode to fetch the day-ahead carbon forecast before running.",
+        error: true,
+      });
+      return;
+    }
     setBusy("run");
     setMessage(null);
     setKpiResult(null);
     try {
       const response = await runDayAhead(settings, {
         Limits: [{ Name: "maxpower", Unit: "W", Value: maxPower }],
-        Options: [{ objective, option: "dayahead", status: [{
-          "status":"ForceCharge",
-          "service":"all",
-          "starttime":"02:00",
-          "endtime":"06:00",
-          "capacity":"1",
-          "recurrence":"daily",
-          "efficiency": 0,
-          "priority": 0,
-          "probability": 1,
-          "capacityStart": 0,
-          "capacityEnd": 1,
-          "capacityMax": 1,
-          "cycleCost": 0,
-          "cycleCarbon": 0,
-          "cycleCostUnit": "£/kWh",
-          "cycleCarbonUnit": "g/kWh"          
-        },
-        {
-          "status":"ForceDischarge",
-          "service":"all",
-          "starttime":"07:15",
-          "endtime":"11:15",
-          "capacity":"1",
-          "recurrence":"daily",
-          "efficiency": 0,
-          "priority": 0,
-          "probability": 1,
-          "capacityStart": 0,
-          "capacityEnd": 1,
-          "capacityMax": 1,
-          "cycleCost": 0,
-          "cycleCarbon": 0,
-          "cycleCostUnit": "£/kWh",
-          "cycleCarbonUnit": "g/kWh"
-        },
-        {
-          "status":"ForceCharge",
-          "service":"all",
-          "starttime":"11:15",
-          "endtime":"13:15",
-          "capacity":"1",
-          "recurrence":"daily",
-          "efficiency": 0,
-          "priority": 0,
-          "probability": 1,
-          "capacityStart": 0,
-          "capacityEnd": 1,
-          "capacityMax": 1,
-          "cycleCost": 0,
-          "cycleCarbon": 0,
-          "cycleCostUnit": "£/kWh",
-          "cycleCarbonUnit": "g/kWh"
-        },
-        {
-          "status":"ForceDischarge",
-          "service":"all",
-          "starttime":"13:15",
-          "endtime":"17:15",
-          "capacity":"1",
-          "recurrence":"daily",
-          "efficiency": 0,
-          "priority": 0,
-          "probability": 1,
-          "capacityStart": 0,
-          "capacityEnd": 1,
-          "capacityMax": 1,
-          "cycleCost": 0,
-          "cycleCarbon": 0,
-          "cycleCostUnit": "£/kWh",
-          "cycleCarbonUnit": "g/kWh"
-        }] }],
-        Demand: demand,
-        Tariff: preset.tariff,
+        Options: [{ objective, option: "dayahead", status: DAY_AHEAD_STATUS_TEMPLATE }],
+        Demand: effectiveDemand,
+        Tariff: activeSeries,
         PeriodHours: 1,
         Recurrence: "daily",
         Dispatch: dispatch,
+        BalanceAssets: balanceAssets,
       });
       setResult(response);
+      setResultDemand(demand);
+      setExcludedAssetIds(new Set());
       setMessage({
         text: dispatch
           ? `Day-ahead schedule computed and dispatched to ${mergeSchedulesByAsset(response.schedules).length} asset(s).`
@@ -223,22 +477,24 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
       <div className="card">
         <div className="form-grid" style={{ gridTemplateColumns: "1fr 1fr 1fr", display: "grid" }}>
           <div className="field">
-            <label>Demand &amp; tariff forecast</label>
-            <div className="radio-row">
-              {Object.entries(DAY_AHEAD_PRESETS).map(([key, p]) => (
-                <label key={key}>
-                  <input
-                    type="radio"
-                    checked={presetKey === key}
-                    onChange={() => setPresetKey(key as keyof typeof DAY_AHEAD_PRESETS)}
-                  />
-                  {p.label}
-                </label>
-              ))}
-            </div>
+            <label>Demand forecast</label>
+            {settings.mode === "demo" && (
+              <div className="radio-row">
+                {Object.entries(DAY_AHEAD_PRESETS).map(([key, p]) => (
+                  <label key={key}>
+                    <input
+                      type="radio"
+                      checked={presetKey === key}
+                      onChange={() => setPresetKey(key as keyof typeof DAY_AHEAD_PRESETS)}
+                    />
+                    {p.label}
+                  </label>
+                ))}
+              </div>
+            )}
             <span className="hint">
               {usingFleetDemand
-                ? "Demand forecast: summed from the dayahead profile of every registered CHESS asset (tariff still from preset)."
+                ? "Demand forecast: summed from the dayahead profile of every registered CHESS asset."
                 : "Demand forecast: preset curve - no asset currently reports a dayahead profile."}
             </span>
           </div>
@@ -266,9 +522,123 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
                 <input type="radio" checked={objective === "carbon"} onChange={() => setObjective("carbon")} />
                 Minimise carbon
               </label>
+              <label>
+                <input type="radio" checked={objective === "risk"} onChange={() => setObjective("risk")} />
+                Minimise risk
+              </label>
             </div>
           </div>
         </div>
+
+        {isCostMode ? (
+          <div className="field" style={{ marginTop: 18 }}>
+            <label>Tariff source</label>
+            <div className="radio-row">
+              <label>
+                <input type="radio" checked={costSource === "static"} onChange={() => setCostSource("static")} />
+                Static (Ofgem price cap)
+              </label>
+              <label>
+                <input type="radio" checked={costSource === "ti"} onChange={() => setCostSource("ti")} />
+                Tariff Interoperability API (preview, mocked)
+              </label>
+            </div>
+
+            {costSource === "static" ? (
+              <>
+                <div className="btn-row" style={{ marginTop: 8 }}>
+                  <button className="btn" onClick={() => setRegionModalOpen(true)}>
+                    {settings.region ? `Region: ${regionLabel(settings.region)}` : "Set region"}
+                  </button>
+                  {settings.region && (
+                    <button className="btn" onClick={() => loadCostTariff(settings.region)} disabled={costBusy}>
+                      {costBusy ? "Refreshing…" : "Refresh tariff"}
+                    </button>
+                  )}
+                </div>
+                <span className={"hint" + (costError ? " status-line error" : "")} style={{ display: "block", marginTop: 4 }}>
+                  {costBusy
+                    ? "Fetching the current Ofgem price cap unit rate…"
+                    : costError
+                    ? costError
+                    : costTariff
+                    ? `Loaded the UtilityPrices.co.uk price cap for ${regionLabel(settings.region)}${
+                        costPeriodLabel ? ` (${costPeriodLabel})` : ""
+                      }.`
+                    : "Set a GB price-cap region to fetch the current electricity unit rate."}
+                </span>
+              </>
+            ) : (
+              <>
+                <div className="hint" style={{ display: "block", marginTop: 8 }}>
+                  No GB electricity supplier has a live Tariff Interoperability endpoint yet - Phase 1a
+                  (public tariff pricing) isn't mandatory until 18 Feb 2027, and suppliers are still in
+                  their implementation/testing window. This uses a local mock built to the exact TI
+                  "Supplier Tariffs" schema, so it's ready to point at a real supplier endpoint once one
+                  goes live (see TI_MOCK_SOURCE in DayAheadPanel.tsx).
+                </div>
+                <div className="btn-row" style={{ marginTop: 8 }}>
+                  <button className="btn" onClick={loadTiTariff} disabled={tiBusy}>
+                    {tiBusy ? "Refreshing…" : "Refresh tariff"}
+                  </button>
+                </div>
+                <span className={"hint" + (tiError ? " status-line error" : "")} style={{ display: "block", marginTop: 4 }}>
+                  {tiBusy
+                    ? "Fetching tomorrow's rates from the mocked TI supplier endpoint…"
+                    : tiError
+                    ? tiError
+                    : tiTariff
+                    ? "Loaded tomorrow's mocked TI dynamic tariff (no real supplier endpoint is live yet)."
+                    : "Click \"Refresh tariff\" to load the mocked TI preview."}
+                </span>
+              </>
+            )}
+          </div>
+        ) : (
+          <div className="field" style={{ marginTop: 18 }}>
+            <label>Carbon forecast postcode</label>
+            <div className="btn-row" style={{ marginTop: 4 }}>
+              <button className="btn" onClick={() => setPostcodeModalOpen(true)}>
+                {settings.postcode ? `Postcode: ${settings.postcode}` : "Set postcode"}
+              </button>
+              {settings.postcode && (
+                <button className="btn" onClick={() => loadCarbonForecast(settings.postcode)} disabled={carbonBusy}>
+                  {carbonBusy ? "Refreshing…" : "Refresh forecast"}
+                </button>
+              )}
+            </div>
+            <span className={"hint" + (carbonError ? " status-line error" : "")} style={{ display: "block", marginTop: 4 }}>
+              {carbonBusy
+                ? "Fetching tomorrow's regional carbon intensity forecast…"
+                : carbonError
+                ? carbonError
+                : carbonForecast
+                ? `Loaded the National Grid ESO day-ahead carbon intensity forecast for ${settings.postcode}.`
+                : "Set a UK postcode area to fetch tomorrow's day-ahead carbon intensity forecast."}
+            </span>
+
+            {isRiskMode && (
+              <>
+                <div className="field" style={{ marginTop: 16 }}>
+                  <label htmlFor="overprovision-factor">Overprovision factor (demand safety margin)</label>
+                  <input
+                    id="overprovision-factor"
+                    type="range"
+                    min={1}
+                    max={4}
+                    step={0.05}
+                    value={overprovisionFactor}
+                    onChange={(e) => setOverprovisionFactor(Number(e.target.value))}
+                  />
+                  <span className="hint">
+                    {`${(overprovisionFactor * 100).toFixed(0)}% of forecast demand`}
+                    {overprovisionFactor !== 1 && " - scheduling against the inflated curve below to hedge against the forecast itself being wrong."}
+                  </span>
+                </div>
+              </>
+            )}
+          </div>
+        )}
 
         <div className="section-title" style={{ marginTop: 18 }}>
           24h forecast preview
@@ -277,43 +647,136 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
           <ComposedChart data={forecastRows} margin={{ top: 4, right: 12, left: 0, bottom: 0 }}>
             <CartesianGrid stroke="var(--gridline)" vertical={false} />
             <XAxis dataKey="hour" interval={3} tick={{ fill: "var(--text-muted)", fontSize: 11 }} axisLine={{ stroke: "var(--baseline)" }} tickLine={false} />
-            <YAxis tick={{ fill: "var(--text-muted)", fontSize: 11 }} axisLine={false} tickLine={false} tickFormatter={(v: number) => formatW(v)} width={56} />
-            <ReferenceLine y={maxPower} stroke="var(--status-critical)" strokeDasharray="4 4" label={{ value: "Limit", position: "right", fill: "var(--status-critical)", fontSize: 11 }} />
+            <YAxis yAxisId="power" tick={{ fill: "var(--text-muted)", fontSize: 11 }} axisLine={false} tickLine={false} tickFormatter={(v: number) => formatW(v)} width={56} />
+            <YAxis
+              yAxisId="series"
+              orientation="right"
+              tick={{ fill: "var(--text-muted)", fontSize: 11 }}
+              axisLine={false}
+              tickLine={false}
+              tickFormatter={(v: number) => (isCostMode ? `${(v * 100).toFixed(0)}p` : v.toFixed(0))}
+              width={44}
+            />
+            <ReferenceLine yAxisId="power" y={maxPower} stroke="var(--status-critical)" strokeDasharray="4 4" label={{ value: "Limit", position: "right", fill: "var(--status-critical)", fontSize: 11 }} />
             <Tooltip
               contentStyle={{ background: "var(--surface-2)", border: "1px solid var(--border)", borderRadius: 8, fontSize: 12.5 }}
-              formatter={(value, name) => (name === "Tariff" ? [`${(Number(value) * 100).toFixed(1)}p/kWh`, name] : [formatW(Number(value)), name])}
+              formatter={(value, name) =>
+                name === seriesName
+                  ? [isCostMode ? `${(Number(value) * 100).toFixed(1)}p/kWh` : `${Number(value).toFixed(0)} gCO₂/kWh`, name]
+                  : [formatW(Number(value)), name]
+              }
             />
-            <Area type="monotone" dataKey="Demand" stroke="var(--series-1)" fill="var(--series-1)" fillOpacity={0.18} strokeWidth={2} />
+            <Area yAxisId="power" type="monotone" dataKey="Demand" stroke="var(--series-1)" fill="var(--series-1)" fillOpacity={0.18} strokeWidth={2} />
+            {showOverprovisionedDemand && (
+              <Line
+                yAxisId="power"
+                type="monotone"
+                dataKey="Overprovisioned demand"
+                stroke="var(--series-3)"
+                strokeWidth={2}
+                strokeDasharray="4 4"
+                dot={false}
+              />
+            )}
+            <Line yAxisId="series" type="monotone" dataKey={seriesName} stroke="var(--series-2)" strokeWidth={2} dot={false} connectNulls />
           </ComposedChart>
         </ResponsiveContainer>
 
         <div className="btn-row" style={{ marginTop: 16 }}>
-          <button className="btn primary" onClick={handleRun} disabled={busy !== "none"}>
+          <button className="btn primary" onClick={handleRun} disabled={busy !== "none" || !activeSeries}>
             {busy === "run" ? "Running…" : "Run day-ahead schedule"}
           </button>
           <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13 }}>
             <input type="checkbox" checked={dispatch} onChange={(e) => setDispatch(e.target.checked)} />
             Dispatch to assets
           </label>
+          <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13 }} title="Each asset only ever recharges from its own capacity - whatever it discharges over the day, it must fully recharge itself, rather than relying on another asset's headroom.">
+            <input type="checkbox" checked={balanceAssets} onChange={(e) => setBalanceAssets(e.target.checked)} />
+            Balance charge/discharge per asset
+          </label>
           {message && <span className={"status-line" + (message.error ? " error" : " good")}>{message.text}</span>}
         </div>
       </div>
 
+      {postcodeModalOpen && (
+        <PostcodeModal
+          initialValue={settings.postcode}
+          onSave={savePostcode}
+          onClose={() => setPostcodeModalOpen(false)}
+        />
+      )}
+
+      {regionModalOpen && (
+        <RegionModal initialValue={settings.region} onSave={saveRegion} onClose={() => setRegionModalOpen(false)} />
+      )}
+
       {result && (
         <>
+          {isRiskMode && result.schedules.length > 0 && (
+            <div className="card">
+              <div className="section-title">Asset-unavailability impact</div>
+              <div className="field">
+                <label>Exclude from this result (recomputed instantly, no re-run needed)</label>
+                <div className="radio-row">
+                  {Array.from(new Set(result.schedules.map((s) => s.id))).map((id) => (
+                    <label key={id}>
+                      <input
+                        type="checkbox"
+                        checked={excludedAssetIds.has(id)}
+                        onChange={() => toggleExcludedAsset(id)}
+                      />
+                      {assetLabel(id)}
+                    </label>
+                  ))}
+                </div>
+                <span className="hint">
+                  Only assets this result actually allocated capacity to can be excluded - their Wh
+                  contribution (the "capacity" each window returned) is removed period-by-period and
+                  cost/unserved-energy are recomputed from the same formulas the schedule itself uses.
+                </span>
+              </div>
+              {exclusionImpact && (
+                <div className="stat-grid" style={{ marginTop: 12 }}>
+                  <div className="stat-tile">
+                    <span className="label">{isCostMode ? "Cost" : "Carbon"} if selected unavailable</span>
+                    <span className="value">{formatSeriesValue(exclusionImpact.predictedCost)}</span>
+                  </div>
+                  <div className="stat-tile">
+                    <span className="label">Change vs computed result</span>
+                    <span className="value" style={{ color: exclusionImpact.predictedCost > result.predictedCost ? "var(--status-critical)" : undefined }}>
+                      {formatSeriesValue(exclusionImpact.predictedCost - result.predictedCost)}
+                    </span>
+                  </div>
+                  <div className="stat-tile">
+                    <span className="label">Unserved demand if selected unavailable</span>
+                    <span className="value" style={{ color: exclusionImpact.unservedEnergy > 0 ? "var(--status-critical)" : undefined }}>
+                      {(exclusionImpact.unservedEnergy / 1000).toFixed(2)} kWh
+                    </span>
+                  </div>
+                  <div className="stat-tile">
+                    <span className="label">Change vs computed result</span>
+                    <span className="value" style={{ color: exclusionImpact.unservedEnergy > result.unservedEnergy ? "var(--status-critical)" : undefined }}>
+                      {((exclusionImpact.unservedEnergy - result.unservedEnergy) / 1000).toFixed(2)} kWh
+                    </span>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="stat-grid">
             <div className="stat-tile">
-              <span className="label">Predicted cost</span>
-              <span className="value">{formatMoney(result.predictedCost, "GBP")}</span>
+              <span className="label">{isCostMode ? "Cost predicted" : "Carbon predicted"}</span>
+              <span className="value">{formatSeriesValue(result.predictedCost)}</span>
             </div>
             <div className="stat-tile">
-              <span className="label">Baseline cost (no flexibility)</span>
-              <span className="value">{formatMoney(result.baselineCost, "GBP")}</span>
+              <span className="label">{isCostMode ? "Cost baseline" : "Carbon baseline"} (no flexibility)</span>
+              <span className="value">{formatSeriesValue(result.baselineCost)}</span>
             </div>
             <div className="stat-tile">
-              <span className="label">Predicted savings</span>
+              <span className="label">Predicted {isCostMode ? "cost" : "carbon"} savings</span>
               <span className="value good">
-                {formatMoney(savings, "GBP")} ({savingsPct.toFixed(0)}%)
+                {formatSeriesValue(savings)} ({savingsPct.toFixed(0)}%)
               </span>
             </div>
             <div className="stat-tile">
@@ -339,12 +802,22 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
                 <Legend wrapperStyle={{ fontSize: 12.5, color: "var(--text-secondary)" }} />
                 <Area type="monotone" dataKey="Demand" stroke="var(--series-3)" fill="var(--series-3)" fillOpacity={0.12} strokeWidth={1.5} />
                 <Line type="monotone" dataKey="Grid import" stroke="var(--series-1)" strokeWidth={2} dot={false} />
+                {exclusionImpact && (
+                  <Line
+                    type="monotone"
+                    dataKey="Grid import (selected unavailable)"
+                    stroke="var(--status-critical)"
+                    strokeWidth={2}
+                    strokeDasharray="4 4"
+                    dot={false}
+                  />
+                )}
               </ComposedChart>
             </ResponsiveContainer>
           </div>
 
           <div className="card">
-            <div className="section-title">Predicted cost per hour</div>
+            <div className="section-title">{isCostMode ? "Cost" : "Carbon"} predicted per hour</div>
             <ResponsiveContainer width="100%" height={200}>
               <BarChart data={periodRows} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
                 <CartesianGrid stroke="var(--gridline)" vertical={false} />
@@ -353,14 +826,14 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
                   tick={{ fill: "var(--text-muted)", fontSize: 12 }}
                   axisLine={false}
                   tickLine={false}
-                  tickFormatter={(v: number) => `${currencySymbol(1, "GBP")}${v.toFixed(2)}`}
-                  width={56}
+                  tickFormatter={(v: number) => formatSeriesValue(v)}
+                  width={80}
                 />
                 <Tooltip
                   contentStyle={{ background: "var(--surface-2)", border: "1px solid var(--border)", borderRadius: 8, fontSize: 12.5 }}
-                  formatter={(value) => formatMoney(Number(value), "GBP")}
+                  formatter={(value) => formatSeriesValue(Number(value))}
                 />
-                <Bar dataKey="Cost" fill="var(--series-1)" radius={[4, 4, 0, 0]} maxBarSize={22} />
+                <Bar dataKey={costSeriesName} fill="var(--series-1)" radius={[4, 4, 0, 0]} maxBarSize={22} />
               </BarChart>
             </ResponsiveContainer>
           </div>
