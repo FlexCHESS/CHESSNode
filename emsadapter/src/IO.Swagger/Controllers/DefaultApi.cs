@@ -1064,7 +1064,7 @@ namespace IO.Swagger.Controllers
                             
                                 
                                 currentStatus.capacityMax = availableCapacity;
-                                //currentStatus.capacity = availableCapacity.ToString();
+                                currentStatus.powerMax = maxPower;
                                 
                 
                                 currentStatus.cycleCost =  cycleCost( availableCapacity/maxEnergy, minSoC/100, batteryType, power20/maxPower );
