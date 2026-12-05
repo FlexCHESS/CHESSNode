@@ -41,13 +41,15 @@ namespace IoT.Services
         [JsonPropertyName("capacityMax")]
         public Double capacityMax{ get; set; }
         [JsonPropertyName("cycleCost")]
-        public Double cycleCost{ get; set; }      
+        public Double cycleCost{ get; set; }    
+        [JsonPropertyName("cycleCostUnit")]
+        public String cycleCostUnit{ get; set; }  
         [JsonPropertyName("cycleCarbon")]
-        public Double cycleCarbon{ get; set; } 
-        [JsonPropertyName("cycleCosUnitt")]
-        public String cycleCostUnit{ get; set; }   
+        public Double cycleCarbon{ get; set; }    
         [JsonPropertyName("cycleCarbonUnit")]
-        public String cycleCarbonUnit{ get; set; }   
+        public String cycleCarbonUnit{ get; set; }
+        [JsonPropertyName("powerMax")]
+        public Double powerMax{ get; set; }
 
         public override bool Equals(object? obj)
         {
@@ -80,4 +82,3 @@ namespace IoT.Services
         }
     }
 }
-

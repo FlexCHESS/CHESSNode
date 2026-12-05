@@ -83,7 +83,7 @@ namespace IO.Swagger.Controllers
             public String currentStatus { get; set; }
             public ChessStatus[] status { get; set; }
             public ChessStatus[] limits { get; set; }
-
+            public Double[] dayahead { get; set; } 
 
         }
 
@@ -443,6 +443,8 @@ namespace IO.Swagger.Controllers
             Double totalCostIn = 0;
             Double totalCostOut = 0;
             Double totalCost = 0;
+            Double totalRiskIn = 0;
+            Double totalRiskOut = 0;
             Double pvPower = 0;
             Double hvacPower = 0;          
             Double bessPower = 0;
@@ -566,6 +568,8 @@ namespace IO.Swagger.Controllers
                                     Double[] costOut = null;
                                     Double[] carbonIn = null;
                                     Double[] carbonOut = null;
+                                    Double[] riskIn = null;
+                                    Double[] riskOut = null;
                                     foreach (KPI kpi in optimiserOut.Options[0].kpi)
                                     {
                                         if (kpi.Name.ToLower().Equals("capacityin"))
@@ -580,6 +584,10 @@ namespace IO.Swagger.Controllers
                                             carbonIn = kpi.Value;
                                         else if (kpi.Name.ToLower().Equals("carbonout"))
                                             carbonOut = kpi.Value;
+                                        else if (kpi.Name.ToLower().Equals("riskin"))
+                                            riskIn = kpi.Value;
+                                        else if (kpi.Name.ToLower().Equals("riskout"))
+                                            riskOut = kpi.Value;
 
                                     }
                                     totalCostIn = 0;
@@ -616,8 +624,11 @@ namespace IO.Swagger.Controllers
                                                             dischargePower = 60 * Double.Parse(csb.capacity)  / duration.TotalMinutes;
 
                                                             totalCostOut +=  dischargePower * csb.cycleCost / 1000;
-                                                                                                    
-                   
+                                                            if (totalRiskOut > 0)
+                                                                totalRiskOut = totalRiskOut/2 + riskOut[level]/2;                               
+                                                            else 
+                                                                totalRiskOut = riskOut[level];                               
+    
                                                             Console.WriteLine(result);
                                                             
 
@@ -630,7 +641,11 @@ namespace IO.Swagger.Controllers
                                                             update += JsonConvert.SerializeObject(csb) + ",";
                                                                 
                                                             totalCostIn += 60 * Double.Parse(csb.capacity)  * csb.cycleCost / (duration.TotalMinutes * 1000);
- 
+                                                            if (totalRiskIn > 0)
+                                                                totalRiskIn = totalRiskIn/2 + riskIn[level]/2;
+                                                            else
+                                                                totalRiskIn = riskIn[level];
+
                                                             Console.WriteLine(result);
                                                         }
                                                     update = update.Trim(',') + "]}";
@@ -660,6 +675,21 @@ namespace IO.Swagger.Controllers
                                         Console.WriteLine("Updating DT - " + aasurl + " - " + postjson);
 
                                         result = Post(aasurl, postjson, authToken);
+
+                                        aasurl = "http://aasserver.default.svc/api/v3.0/aas/submodels/"+chess+"CostEntity/submodel-elements/sme-"+chess+"riskIn/invoke/$value";
+                                        postjson = "{\"value\":"+ totalRiskIn + "}";
+
+                                        Console.WriteLine("Updating DT - " + aasurl + " - " + postjson);
+
+                                        result = Post(aasurl, postjson, authToken);
+            
+                                        aasurl = "http://aasserver.default.svc/api/v3.0/aas/submodels/"+chess+"CostEntity/submodel-elements/sme-"+chess+"riskOut/invoke/$value";
+                                        postjson = "{\"value\":"+ totalRiskOut + "}";
+
+                                        Console.WriteLine("Updating DT - " + aasurl + " - " + postjson);
+
+                                        result = Post(aasurl, postjson, authToken);
+
 
 
 
@@ -936,296 +966,184 @@ namespace IO.Swagger.Controllers
 
             CHESS[] currentStates = JsonConvert.DeserializeObject<CHESS[]>(result);
 
-            foreach (ChessStatus status in body.status)
+            foreach (CHESS currentState in currentStates)
             {       
 
-
-                
                 try {
-                    Int32 startHour = Int32.Parse(status.starttime.Substring(0, 2));
-                    Int32 startMinute = Int32.Parse(status.starttime.Substring(3, 2));
-                    Int32 endHour = Int32.Parse(status.endtime.Substring(0, 2));
-                    Int32 endMinute = Int32.Parse(status.endtime.Substring(3, 2));  
-                    Double targetCapacity = Double.Parse(status.capacity);
-                    TimeSpan start = new TimeSpan(startHour, startMinute, 0); 
-                    TimeSpan end = new TimeSpan(endHour, endMinute, 0);
-                    
-                    // See the current flexibility provision matching this requirement
-                    foreach (CHESS currentState in currentStates)
+  
+
+                    foreach (ChessStatus currentStatus in currentState.status)
                     {
-                        Console.WriteLine("CHESS status " + currentState.id);   
-                        if (body == null || body.location == null || currentState.location == null || currentState.location.ToLower().Equals(body.location.ToLower()))                    
-                        foreach (ChessStatus currentStatus in currentState.status)
-                        {
-                            if (currentStatus.recurrence.ToLower().Contains("daily") || currentStatus.recurrence.Equals(status.recurrence))
+                            if (currentStatus.status.ToLower().Contains("force"))
                             {
-                                if (status.status == null || status.status.ToLower().Contains(currentStatus.status.ToLower()))
-                                if (status.service == null || status.service.Equals("all") || status.service.ToLower().Equals(currentStatus.service.ToLower()))
-                                {
-                                    startHour = Int32.Parse(currentStatus.starttime.Substring(0, 2));
-                                    startMinute = Int32.Parse(currentStatus.starttime.Substring(3, 2));
-                                    endHour = Int32.Parse(currentStatus.endtime.Substring(0, 2));
-                                    endMinute = Int32.Parse(currentStatus.endtime.Substring(3, 2));  
-                                    
-                                    Double capacity = Double.Parse(currentStatus.capacity);
-                                    TimeSpan thisStart = new TimeSpan(startHour, startMinute, 0); 
-                                    TimeSpan thisEnd = new TimeSpan(endHour, endMinute, 0);
 
-                                    TimeSpan period = thisEnd-thisStart;
-                                    TimeSpan overlap = new TimeSpan(0,0,0);
-                                    Double capacityStart = 0;
-                                    Double capacityEnd = 0;
-                                    
-                                    // Determine the available proportion of capacity for the requested period
-                                    if (TimeSpan.Compare(thisStart,start) >= 0)
-                                    {
-                                         capacityStart = 0;
-                                        if (TimeSpan.Compare(end, thisEnd) >= 0)
-                                        {
-                                            capacityEnd = capacity;
-                                        } else {
-                                            capacityEnd = (Double) ((end - thisStart).TotalMinutes) * capacity / period.TotalMinutes;
-                                        }
-                                    } else {
-                                        capacityStart = (Double) ((start - thisStart).TotalMinutes) * capacity / period.TotalMinutes;
-                                        if (TimeSpan.Compare(end,thisEnd) >= 0)
-                                        {
-                                            capacityEnd = capacityStart + (Double) ((thisEnd - start).TotalMinutes) * capacity / period.TotalMinutes;
-                                        } else {
-                                            capacityEnd = capacityStart + (Double) ((end - start).TotalMinutes) * capacity / period.TotalMinutes;
+                                String url = "http://aasserver.default.svc/api/v3.0/submodels/" + currentState.id + "EnergyEntity/submodel-elements/$value";
 
-                                        }
-                                    }
-
-
-                                    if (capacityStart > capacity) capacityStart = capacity;
-                                    if (capacityEnd > capacity) capacityEnd = capacity;
-                       
-
-                                    Console.WriteLine("Capacity at start is " + capacityStart+ " of total " + capacity);
-                                    Console.WriteLine("Capacity at end is " + capacityEnd+ " of total " + capacity);
-                                    currentStatus.capacityStart = capacityStart;
-                                    currentStatus.capacityEnd = capacityEnd;
-
-                                }
-                            }
-
-                        }
+                                Console.WriteLine("Getting energy entity from DT - " + url);
+                                result = Get(url, authToken);
+                                Console.WriteLine("Got " + result);
                         
-                    }
-              
-                    // Now see what capacity is needed
-                    if (targetCapacity > 0)
-                    {
+                                DTData[] dtData = JsonConvert.DeserializeObject<DTData[]>(result);
+                                Double maxEnergy = 0;
+                                Double maxPower = 0;
+                                Double efficiency = 1;
+                                Double power20 = 0;
+                                Double minSoC = 0;
+                                String batteryType = "";
 
-
-                            Console.WriteLine("Capacity needed for " + status.starttime + "->" + status.endtime + " " + status.status  + " is " + targetCapacity);
-
-                            foreach (CHESS currentState in currentStates)
-                            {
-                                Console.WriteLine("CHESS status " + currentState.id);   
-                                if (body == null || body.location == null || currentState.location == null || currentState.location.ToLower().Equals(body.location.ToLower()))                    
-                                foreach (ChessStatus currentStatus in currentState.status)
+                                if (dtData != null && dtData.Length > 0)
                                 {
-                                    if (currentStatus.recurrence.ToLower().Contains("daily") || currentStatus.recurrence.Equals(status.recurrence))
-                                    {
-                                        Console.WriteLine("Checking " + currentState.id);
-                                        if (status.status == null ||status.status.ToLower().Contains(currentStatus.status.ToLower()))
-                                        if (status.service == null || status.service.Equals("all") || status.service.ToLower().Equals(currentStatus.service.ToLower()))
-                                        {
-
-                                            if (status.status.ToLower().Contains("force"))
-                                            {
-
-                                                String url = "http://aasserver.default.svc/api/v3.0/submodels/" + currentState.id + "EnergyEntity/submodel-elements/$value";
-
-                                                Console.WriteLine("Getting energy entity from DT - " + url);
-                                                result = Get(url, authToken);
-                                                Console.WriteLine("Got " + result);
-                                        
-                                                DTData[] dtData = JsonConvert.DeserializeObject<DTData[]>(result);
-                                                Double maxEnergy = 0;
-                                                Double maxPower = 0;
-                                                Double efficiency = 1;
-                                                Double power20 = 0;
-                                                Double minSoC = 0;
-                                                String batteryType = "";
-
-                                                if (dtData != null && dtData.Length > 0)
-                                                {
-                                                    maxEnergy = dtLookup(dtData, "maximumAllowedBatteryEnergy");      
-                                                    efficiency = dtLookup(dtData, "energyRoundtripEfficiency") / 100;
-                                                } else
-                                                    Console.WriteLine("Cannot get energy data from DT");
+                                    maxEnergy = dtLookup(dtData, "maximumAllowedBatteryEnergy");      
+                                    efficiency = dtLookup(dtData, "energyRoundtripEfficiency") / 100;
+                                } else
+                                    Console.WriteLine("Cannot get energy data from DT");
 
 
-                                                url = "http://aasserver.default.svc/api/v3.0/submodels/" + currentState.id + "PowerEntity/submodel-elements/$value";
+                                url = "http://aasserver.default.svc/api/v3.0/submodels/" + currentState.id + "PowerEntity/submodel-elements/$value";
 
-                                                Console.WriteLine("Getting power entity from DT - " + url);
-                                                result = Get(url, authToken);
-                                                Console.WriteLine("Got " + result);
-                                        
-                                                dtData = JsonConvert.DeserializeObject<DTData[]>(result);
-                                              
-                                                if (dtData != null && dtData.Length > 0)
-                                                {
-                                                    maxPower = dtLookup(dtData, "maximumAllowedBatteryPower");      
-                                                    power20 = dtLookup(dtData, "powerCapabilityAt20Charge");
-                                                    if (power20 == null || power20 == 0) power20 = maxPower;
-
-                                                } else
-                                                    Console.WriteLine("Cannot get power data from DT");
-
-
-                                                url = "http://aasserver.default.svc/api/v3.0/submodels/" + currentState.id + "StateOfBatteryEntity/submodel-elements/$value";
-
-                                                Console.WriteLine("Getting state of battery entity from DT - " + url);
-                                                result = Get(url, authToken);
-                                                Console.WriteLine("Got " + result);
-                                        
-                                                dtData = JsonConvert.DeserializeObject<DTData[]>(result);
-                                                
-                                                if (dtData != null && dtData.Length > 0)
-                                                {
-                                                    minSoC = dtLookup(dtData, "minSoC");      
-                                                
-
-                                                } else
-                                                    Console.WriteLine("Cannot get battery state data from DT");
-
-
-                                                url = "http://aasserver.default.svc/api/v3.0/submodels/" + currentState.id + "IdentificationEntity/submodel-elements/$value";
-
-                                                Console.WriteLine("Getting identification entity from DT - " + url);
-                                                result = Get(url, authToken);
-                                                Console.WriteLine("Got " + result);
-                                        
-                                                DTString[] dtString = JsonConvert.DeserializeObject<DTString[]>(result);
-                                                
-                                                if (dtString != null && dtString.Length > 0)
-                                                {
-
-                                                    foreach (DTString data in dtString)
-                                                        if (data.Id.EndsWith("batteryType")) batteryType = data.Value;
-                                                        
-                                                
-
-                                                } else
-                                                    Console.WriteLine("Cannot get identification data from DT");
-
-                                                // available capacity is max energy less prior committment / use
-                                                Double thisCapacity = currentStatus.capacityEnd; 
-                                                if (thisCapacity < 0) thisCapacity = 0;
-                                                // see if we are energy capacity or power limited 
-                                                if (maxEnergy * efficiency > thisCapacity)
-                                                {
-                                                    Console.WriteLine("Can increase this capacity " + currentState.id);
-                                                    currentStatus.efficiency = efficiency*100;
-                                               
-                                                    Double availableCapacity = maxEnergy * (1-minSoC/100) * efficiency - thisCapacity;
-                                                    Double energyLimit = efficiency * power20 * (end-start).TotalMinutes / 60;    
-                                                 
-                                                    if (availableCapacity > energyLimit) 
-                                                    {
-                                                        Console.WriteLine("Available capacity greater than limit "  + energyLimit);
-                                                        currentStatus.capacityMax = energyLimit;
-                                                      
-                                                        currentStatus.probability =  1 - thisCapacity/(energyLimit+thisCapacity);
-    
-                                                    } else
-                                                    {
-                                                        Console.WriteLine("Available capacity less than limit "  + energyLimit);
-                                                        currentStatus.probability =  1 - thisCapacity / (thisCapacity+availableCapacity);
-                                                        currentStatus.capacityMax = thisCapacity + availableCapacity;
-                                                    
-                                                    }
-                                  ;
-                                                    currentStatus.cycleCost =  cycleCost( currentStatus.capacityMax/maxEnergy, thisCapacity/maxEnergy, batteryType, (60*availableCapacity/(end-start).TotalMinutes)/maxEnergy );
-                                                    currentStatus.cycleCarbon =  cycleCarbon( currentStatus.capacityMax/maxEnergy, thisCapacity/maxEnergy, batteryType, (60*availableCapacity/(end-start).TotalMinutes)/maxEnergy );
-                                                    currentStatus.cycleCostUnit = "€/kWh";
-                                                    currentStatus.cycleCarbonUnit = "g/kWh";
-
-                                                    if (res.IndexOf(currentState) < 0)
-                                                        res.Add(currentState);
-                                                }
-
-                                            }
-                                        }
-                                    }
-                                }
-                               
-                            }
-                            // now calculate the priority levels 
-                            Int32[] ranks = new Int32[res.Count];
-                            for (int i=0; i<res.Count; i++)
-                            {
-                                Double maxProb = Double.MaxValue;
-                                Int32 maxIndex = 0;
-                                foreach (CHESS resState in res)
+                                Console.WriteLine("Getting power entity from DT - " + url);
+                                result = Get(url, authToken);
+                                Console.WriteLine("Got " + result);
+                        
+                                dtData = JsonConvert.DeserializeObject<DTData[]>(result);
+                                
+                                if (dtData != null && dtData.Length > 0)
                                 {
-                                    Double totalProb = 0;
-                                    Int32 probCount = 0;
-                                    foreach (ChessStatus resStatus in resState.status)
-                                    {
-                                    
-                                            totalProb += resStatus.cycleCost; 
-                                            probCount ++;
+                                    maxPower = dtLookup(dtData, "maximumAllowedBatteryPower");      
+                                    power20 = dtLookup(dtData, "powerCapabilityAt20Charge");
+                                    if (power20 == null || power20 == 0) power20 = maxPower;
+
+                                } else
+                                    Console.WriteLine("Cannot get power data from DT");
+
+
+                                url = "http://aasserver.default.svc/api/v3.0/submodels/" + currentState.id + "StateOfBatteryEntity/submodel-elements/$value";
+
+                                Console.WriteLine("Getting state of battery entity from DT - " + url);
+                                result = Get(url, authToken);
+                                Console.WriteLine("Got " + result);
+                        
+                                dtData = JsonConvert.DeserializeObject<DTData[]>(result);
+                                
+                                if (dtData != null && dtData.Length > 0)
+                                {
+                                    minSoC = dtLookup(dtData, "minSoC");      
+                                
+
+                                } else
+                                    Console.WriteLine("Cannot get battery state data from DT");
+
+
+                                url = "http://aasserver.default.svc/api/v3.0/submodels/" + currentState.id + "IdentificationEntity/submodel-elements/$value";
+
+                                Console.WriteLine("Getting identification entity from DT - " + url);
+                                result = Get(url, authToken);
+                                Console.WriteLine("Got " + result);
+                        
+                                DTString[] dtString = JsonConvert.DeserializeObject<DTString[]>(result);
+                                
+                                if (dtString != null && dtString.Length > 0)
+                                {
+
+                                    foreach (DTString data in dtString)
+                                        if (data.Id.EndsWith("batteryType")) batteryType = data.Value;
                                         
-                                    }
+                                
 
-                                    // rank based on probability order
-                                    if (totalProb/probCount < maxProb)
-                                    {
-                                        int j=0;
-                                        for (j=0; j<i; j++)
-                                        {
-                                            if (ranks[j] ==  res.IndexOf(resState))
-                                             break;
-                                        }
-                                        if (j==i)
-                                        {
-                                            maxIndex = res.IndexOf(resState);
-                                            maxProb = totalProb/probCount;
-                                        }
-                                    }
+                                } else
+                                    Console.WriteLine("Cannot get identification data from DT");
 
-                                }
-                                ranks[i] = maxIndex;
-                                Console.WriteLine("Rank " + i + " is "  + maxIndex);
-                            }
-                            Int32 count = 0;
-                            Int32 level = 0;
-                            // now assign the priority levels
-                            for (int i=0; i<res.Count; i++)
-                            {
-                                foreach (ChessStatus resStatus in res[ranks[i]].status)
-                                {
-                                    resStatus.priority = level;
-                                }
-                                count++; 
-                                if (count > res.Count/10)
-                                {
-                                    count = 0;
-                                    level++;
-                                }
                             
+                                
+                                
+                                currentStatus.efficiency = efficiency*100;
+                            
+                                Double availableCapacity = maxEnergy * (1-minSoC/100) * efficiency;
+                                    
+                                
+                            
+                                
+                                currentStatus.capacityMax = availableCapacity;
+                                //currentStatus.capacity = availableCapacity.ToString();
+                                
+                
+                                currentStatus.cycleCost =  cycleCost( availableCapacity/maxEnergy, minSoC/100, batteryType, power20/maxPower );
+                                currentStatus.cycleCarbon =  cycleCarbon( availableCapacity/maxEnergy, minSoC/100, batteryType, power20/maxPower );
+                                currentStatus.cycleCostUnit = "€/kWh";
+                                currentStatus.cycleCarbonUnit = "g/kWh";
+                                currentStatus.probability =  availableCapacity / maxEnergy;
 
-                            }
+                             
 
-
-
+                            } 
+                            
                     }
-                    
+                    //if (res.IndexOf(currentState) < 0)
+                        res.Add(currentState);
 
                 } catch (Exception ex)
                 {
                     Console.WriteLine("Error " + ex.ToString());
-                }      
-     
-                      
+                }  
+ 
             }
+            // now calculate the priority levels 
+            Int32[] ranks = new Int32[res.Count];
+            for (int i=0; i<res.Count; i++)
+            {
+                Double maxProb = Double.MaxValue;
+                Int32 maxIndex = 0;
+                foreach (CHESS resState in res)
+                {
+                    Double totalProb = 0;
+                    Int32 probCount = 0;
+                    foreach (ChessStatus resStatus in resState.status)
+                    {
+                    
+                            totalProb += resStatus.cycleCost; 
+                            probCount ++;
+                        
+                    }
+
+                    // rank based on probability order
+                    if (totalProb/probCount < maxProb)
+                    {
+                        int j=0;
+                        for (j=0; j<i; j++)
+                        {
+                            if (ranks[j] ==  res.IndexOf(resState))
+                                break;
+                        }
+                        if (j==i)
+                        {
+                            maxIndex = res.IndexOf(resState);
+                            maxProb = totalProb/probCount;
+                        }
+                    }
+
+                }
+                ranks[i] = maxIndex;
+                Console.WriteLine("Rank " + i + " is "  + maxIndex);
+            }
+            Int32 count = 0;
+            Int32 level = 0;
+            // now assign the priority levels
+            for (int i=0; i<res.Count; i++)
+            {
+                foreach (ChessStatus resStatus in res[ranks[i]].status)
+                {
+                    resStatus.priority = level;
+                }
+                count++; 
+                if (count > res.Count/10)
+                {
+                    count = 0;
+                    level++;
+                }
             
-            res.Add(body);
+            }
+   
+            
 
             return Json(res);
 
