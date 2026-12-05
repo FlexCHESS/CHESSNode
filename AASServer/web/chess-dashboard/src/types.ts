@@ -28,6 +28,7 @@ export interface ChessStatusWindow {
   capacityStart: number;
   capacityEnd: number;
   capacityMax: number;
+  powerMax: number; // W; the asset's own rated power limit for this window (0/unset = unconstrained)
   cycleCost: number;
   cycleCarbon: number;
   cycleCostUnit: string;
@@ -100,7 +101,12 @@ export type OptimiserResponse = OptimiserResultOption[];
 // POST /run/dayahead.
 export interface DayAheadRequest {
   Limits: Limit[]; // expects one entry named "maxpower" (Unit "W")
-  Options: OptionIn[]; // Options[0].objective/option are echoed back; Status is ignored
+  // Options[0].objective/option are echoed back. Status is NOT inert in live mode - the EMS
+  // adapter's /current POST handler uses each entry as an active matching filter (status must
+  // substring-match the real asset's own status; capacity gets clipped to the overlap between the
+  // entry's time window and the asset's own) - see DayAheadPanel.DAY_AHEAD_STATUS_TEMPLATE for the
+  // full explanation and why every entry there spans the whole day.
+  Options: OptionIn[];
   Demand: number[]; // forecast net demand before flexibility, one per period, in W
   // Day-ahead price/intensity forecast, one per period. The Day-ahead tab feeds this with the
   // current Ofgem price cap unit rate (currency/kWh, flat across all periods) from the
@@ -111,6 +117,10 @@ export interface DayAheadRequest {
   PeriodHours: number;
   Recurrence: Recurrence | string;
   Dispatch: boolean;
+  // CHESS ids to exclude entirely from the available discharge/charge capacity for this run - lets
+  // the Day-ahead tab's "Minimise risk" re-run-excluding-selected option actually re-optimise
+  // without the selected assets, rather than approximating the impact client-side.
+  UnavailableChessIds?: string[];
   // If true, each asset's net charge and net discharge over the day are constrained to be equal -
   // whatever an asset discharges, only that same asset's own charge capacity may recharge it,
   // rather than any charge capacity across the fleet. Default false: only the aggregate total

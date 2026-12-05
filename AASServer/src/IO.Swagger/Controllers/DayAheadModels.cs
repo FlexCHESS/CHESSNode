@@ -31,6 +31,13 @@ namespace IO.Swagger.Controllers
         // Recurrence label applied to the generated schedule entries (default: "daily")
         public String Recurrence { get; set; } = "daily";
 
+        // CHESS ids to exclude entirely from the available discharge/charge capacity for this run -
+        // lets a caller ask "what would this day look like if these assets were offline?" (e.g. the
+        // Day-ahead tab's "Minimise risk" re-run-excluding-selected option) by actually
+        // re-optimising without them, rather than approximating the impact client-side. Null/empty
+        // means every asset the EMS adapter reports is available, as before.
+        public String[] UnavailableChessIds { get; set; }
+
         // If true, each asset's net charge and net discharge over the day are constrained to be
         // equal - whatever an asset discharges, only that same asset's own charge capacity may
         // recharge it, rather than any charge capacity across the fleet. Default false: only the

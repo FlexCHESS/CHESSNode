@@ -17,6 +17,7 @@ import type {
   ChessCapability,
   ChessStatusProfile,
   ChessStatusWindow,
+  DayAheadRequest,
   DayAheadResult,
   Objective,
   OptimiserResultOption,
@@ -49,17 +50,26 @@ interface Props {
 // the real spec, ready to repoint at a real `TiSupplierSource.baseUrl` once one goes live.
 const TI_MOCK_SOURCE: TiSupplierSource = { supplierMpid: "MOCK", baseUrl: "mock" };
 
-// Options[0].status is ignored server-side for /run/dayahead (see DayAheadRequest.Options in
-// types.ts) - the EMS adapter's own /current query (live) or demoStatusProfiles (demo) is what
-// actually supplies available flexibility. This placeholder set of windows just satisfies the
-// shared OptionIn shape; reused for every day-ahead call this panel makes, including the risk
-// scenario comparison below.
+// Options[0].status is NOT inert metadata for live /run/dayahead calls, despite what
+// DayAheadRequest.Options' doc comment in types.ts says - the EMS adapter's /current POST handler
+// (emsadapter's DefaultApi.currentPost) uses each entry's status/time window as an active
+// matching filter: it only surfaces a real asset whose own reported status contains (as a
+// substring) one of these entries' status strings, and it clips the asset's reported capacity
+// down to the overlap between the asset's own window and this entry's [starttime, endtime] - so a
+// narrow window here silently hides capacity the asset actually has outside it. Every entry spans
+// the full day for exactly that reason: the widest possible window can only ever reveal more of
+// an asset's real capacity, never less. One entry per status type the EMS adapter's matching
+// logic recognises (ForceCharge/ForceDischarge get the full discharge/charge treatment; Curtail
+// is included for forward-compatibility - the adapter's current matching logic only performs its
+// capacity lookup for statuses containing "force", so curtailment assets aren't actually
+// discoverable via this endpoint yet, but this doesn't hurt once that's fixed). Reused for every
+// day-ahead call this panel makes, including the risk scenario comparison and re-run-excluding.
 const DAY_AHEAD_STATUS_TEMPLATE: ChessStatusWindow[] = [
   {
     status: "ForceCharge",
     service: "all",
-    starttime: "02:00",
-    endtime: "06:00",
+    starttime: "00:00",
+    endtime: "23:59",
     capacity: "1",
     recurrence: "daily",
     efficiency: 0,
@@ -68,6 +78,7 @@ const DAY_AHEAD_STATUS_TEMPLATE: ChessStatusWindow[] = [
     capacityStart: 0,
     capacityEnd: 1,
     capacityMax: 1,
+    powerMax: 0,
     cycleCost: 0,
     cycleCarbon: 0,
     cycleCostUnit: "£/kWh",
@@ -76,8 +87,8 @@ const DAY_AHEAD_STATUS_TEMPLATE: ChessStatusWindow[] = [
   {
     status: "ForceDischarge",
     service: "all",
-    starttime: "07:15",
-    endtime: "11:15",
+    starttime: "00:00",
+    endtime: "23:59",
     capacity: "1",
     recurrence: "daily",
     efficiency: 0,
@@ -86,16 +97,17 @@ const DAY_AHEAD_STATUS_TEMPLATE: ChessStatusWindow[] = [
     capacityStart: 0,
     capacityEnd: 1,
     capacityMax: 1,
+    powerMax: 0,
     cycleCost: 0,
     cycleCarbon: 0,
     cycleCostUnit: "£/kWh",
     cycleCarbonUnit: "g/kWh",
   },
   {
-    status: "ForceCharge",
+    status: "Curtail",
     service: "all",
-    starttime: "11:15",
-    endtime: "13:15",
+    starttime: "00:00",
+    endtime: "23:59",
     capacity: "1",
     recurrence: "daily",
     efficiency: 0,
@@ -104,24 +116,7 @@ const DAY_AHEAD_STATUS_TEMPLATE: ChessStatusWindow[] = [
     capacityStart: 0,
     capacityEnd: 1,
     capacityMax: 1,
-    cycleCost: 0,
-    cycleCarbon: 0,
-    cycleCostUnit: "£/kWh",
-    cycleCarbonUnit: "g/kWh",
-  },
-  {
-    status: "ForceDischarge",
-    service: "all",
-    starttime: "13:15",
-    endtime: "17:15",
-    capacity: "1",
-    recurrence: "daily",
-    efficiency: 0,
-    priority: 0,
-    probability: 1,
-    capacityStart: 0,
-    capacityEnd: 1,
-    capacityMax: 1,
+    powerMax: 0,
     cycleCost: 0,
     cycleCarbon: 0,
     cycleCostUnit: "£/kWh",
@@ -145,7 +140,7 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
   // arriving/changing in live mode) and would otherwise desync the chart/impact figures below from
   // what the displayed result was actually run against.
   const [resultDemand, setResultDemand] = useState<number[] | null>(null);
-  const [busy, setBusy] = useState<"none" | "run" | "kpi">("none");
+  const [busy, setBusy] = useState<"none" | "run" | "rerun" | "kpi">("none");
   const [message, setMessage] = useState<{ text: string; error?: boolean } | null>(null);
   const [kpiResult, setKpiResult] = useState<OptimiserResultOption | null>(null);
 
@@ -399,6 +394,20 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
     [result, costSeriesName, exclusionImpact, resultDemand]
   );
 
+  function buildDayAheadRequest(unavailableChessIds?: string[]): DayAheadRequest {
+    return {
+      Limits: [{ Name: "maxpower", Unit: "W", Value: maxPower }],
+      Options: [{ objective, option: "dayahead", status: DAY_AHEAD_STATUS_TEMPLATE }],
+      Demand: effectiveDemand,
+      Tariff: activeSeries!,
+      PeriodHours: 1,
+      Recurrence: "daily",
+      Dispatch: dispatch,
+      BalanceAssets: balanceAssets,
+      UnavailableChessIds: unavailableChessIds,
+    };
+  }
+
   async function handleRun() {
     if (!activeSeries) {
       setMessage({
@@ -415,16 +424,7 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
     setMessage(null);
     setKpiResult(null);
     try {
-      const response = await runDayAhead(settings, {
-        Limits: [{ Name: "maxpower", Unit: "W", Value: maxPower }],
-        Options: [{ objective, option: "dayahead", status: DAY_AHEAD_STATUS_TEMPLATE }],
-        Demand: effectiveDemand,
-        Tariff: activeSeries,
-        PeriodHours: 1,
-        Recurrence: "daily",
-        Dispatch: dispatch,
-        BalanceAssets: balanceAssets,
-      });
+      const response = await runDayAhead(settings, buildDayAheadRequest());
       setResult(response);
       setResultDemand(demand);
       setExcludedAssetIds(new Set());
@@ -432,6 +432,33 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
         text: dispatch
           ? `Day-ahead schedule computed and dispatched to ${mergeSchedulesByAsset(response.schedules).length} asset(s).`
           : "Day-ahead schedule computed (not dispatched).",
+      });
+      if (dispatch) onDispatched();
+    } catch (err) {
+      setMessage({ text: (err as Error).message, error: true });
+    } finally {
+      setBusy("none");
+    }
+  }
+
+  // Re-runs the full day-ahead optimisation (not just the client-side approximation in
+  // `exclusionImpact` above) with the ticked assets' capacity genuinely removed from the resource
+  // pool the allocator sees - a real re-optimisation, not an estimate. Replaces the current result
+  // outright, since the exclusion is now baked into it rather than hypothetical.
+  async function handleRerunExcluding() {
+    if (!activeSeries || excludedAssetIds.size === 0) return;
+    setBusy("rerun");
+    setMessage(null);
+    setKpiResult(null);
+    try {
+      const response = await runDayAhead(settings, buildDayAheadRequest(Array.from(excludedAssetIds)));
+      setResult(response);
+      setResultDemand(demand);
+      setExcludedAssetIds(new Set());
+      setMessage({
+        text: dispatch
+          ? `Day-ahead schedule re-run excluding the selected asset(s) and dispatched to ${mergeSchedulesByAsset(response.schedules).length} asset(s).`
+          : "Day-ahead schedule re-run excluding the selected asset(s) (not dispatched).",
       });
       if (dispatch) onDispatched();
     } catch (err) {
@@ -759,6 +786,17 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
                       {((exclusionImpact.unservedEnergy - result.unservedEnergy) / 1000).toFixed(2)} kWh
                     </span>
                   </div>
+                </div>
+              )}
+              {excludedAssetIds.size > 0 && (
+                <div className="btn-row" style={{ marginTop: 12 }}>
+                  <button className="btn" onClick={handleRerunExcluding} disabled={busy !== "none"}>
+                    {busy === "rerun" ? "Re-running…" : "Re-run excluding selected"}
+                  </button>
+                  <span className="field hint" style={{ margin: 0 }}>
+                    Actually re-optimises with the selected asset(s)' capacity removed from the
+                    pool entirely, instead of the instant estimate above - replaces this result.
+                  </span>
                 </div>
               )}
             </div>

@@ -1349,6 +1349,7 @@ namespace IO.Swagger.Controllers
             public Double Capacity;
             public Double CostPerWh;
             public Double Used;
+            public Double PowerMax;
             // Period range (inclusive) within which this resource may be allocated - defaults to
             // the whole horizon. Used by the EFDM-sourced day-ahead endpoint to honour a Flexible
             // Load's validity window; unused (i.e. always the full horizon) for EMS-sourced resources.
@@ -1388,7 +1389,8 @@ namespace IO.Swagger.Controllers
                 cycleCarbon = template.cycleCarbon,
                 cycleCostUnit = template.cycleCostUnit,
                 cycleCarbonUnit = template.cycleCarbonUnit,
-                probability = template.probability
+                probability = template.probability,
+                powerMax = template.powerMax
             };
         }
 
@@ -1416,10 +1418,11 @@ namespace IO.Swagger.Controllers
         // over the day come out exactly equal.
         private (Double[] GridImport, Double[] Unserved, Double TotalCost, Double BaselineCost, Double ToReplenish) AllocateDayAhead(
             Double[] demand, Double[] tariff, Double periodHours, Double limit,
-            List<FlexResource> dischargeResources, List<FlexResource> chargeResources, Boolean balanceAssets = false)
+            List<FlexResource> dischargeResources, List<FlexResource> chargeResources,
+            List<FlexResource> curtailResources, Boolean balanceAssets = false)
         {
             if (!balanceAssets)
-                return RunAllocationPass(demand, tariff, periodHours, limit, dischargeResources, chargeResources, null);
+                return RunAllocationPass(demand, tariff, periodHours, limit, dischargeResources, chargeResources, curtailResources, null);
 
             // Capping each asset's discharge at min(its own discharge capacity, its own charge
             // capacity) isn't sufficient on its own - limited grid headroom in cheap-tariff periods
@@ -1430,16 +1433,21 @@ namespace IO.Swagger.Controllers
             // frees up headroom for others (never takes any away), so no asset's achievable recharge
             // can get worse between iterations - this converges (bounded below by zero, and bounded
             // in practice by the finite number of period/resource combinations that can bind).
+            // An asset with discharge capacity but no charge resources at all (or vice versa) has
+            // nothing to balance against - capping it at min(X, 0) = 0 would silently drop a
+            // perfectly available, one-directional asset from consideration entirely. So only
+            // bidirectional assets get capped here; a one-directional asset's discharge is left
+            // uncapped by the balance mechanism (PositiveInfinity), same as if it weren't balanced.
             Dictionary<String, Double> dischargeCapByAsset = dischargeResources
                 .GroupBy(r => r.ChessId ?? "").ToDictionary(g => g.Key, g => g.Sum(r => r.Capacity));
             Dictionary<String, Double> chargeCapByAsset = chargeResources
                 .GroupBy(r => r.ChessId ?? "").ToDictionary(g => g.Key, g => g.Sum(r => r.Capacity));
             Dictionary<String, Double> cap = dischargeCapByAsset.ToDictionary(
                 kv => kv.Key,
-                kv => Math.Min(kv.Value, chargeCapByAsset.TryGetValue(kv.Key, out Double chargeCap) ? chargeCap : 0));
+                kv => chargeCapByAsset.TryGetValue(kv.Key, out Double chargeCap) ? Math.Min(kv.Value, chargeCap) : Double.PositiveInfinity);
 
             const Double epsilonWh = 0.01;
-            var pass = RunAllocationPass(demand, tariff, periodHours, limit, dischargeResources, chargeResources, cap);
+            var pass = RunAllocationPass(demand, tariff, periodHours, limit, dischargeResources, chargeResources, curtailResources, cap);
             for (Int32 iteration = 0; iteration < 20; iteration++)
             {
                 Dictionary<String, Double> usedDischargeByAsset = dischargeResources
@@ -1450,6 +1458,11 @@ namespace IO.Swagger.Controllers
                 Boolean anyShortfall = false;
                 foreach (String assetId in usedDischargeByAsset.Keys)
                 {
+                    // No charge capability at all - balance is inapplicable (see cap's
+                    // construction above), so leave it uncapped rather than let a "shortfall" of
+                    // exactly its own full discharge (it has nowhere to recharge it) tighten the
+                    // cap back down to zero on the next iteration.
+                    if (!chargeCapByAsset.ContainsKey(assetId)) continue;
                     Double usedCharge = usedChargeByAsset.TryGetValue(assetId, out Double uc) ? uc : 0;
                     if (usedDischargeByAsset[assetId] - usedCharge > epsilonWh)
                     {
@@ -1461,20 +1474,39 @@ namespace IO.Swagger.Controllers
 
                 foreach (FlexResource r in dischargeResources) { r.Remaining = r.Capacity; r.Used = 0; r.Allocations = new List<(Int32, Double)>(); }
                 foreach (FlexResource r in chargeResources) { r.Remaining = r.Capacity; r.Used = 0; r.Allocations = new List<(Int32, Double)>(); }
-                pass = RunAllocationPass(demand, tariff, periodHours, limit, dischargeResources, chargeResources, cap);
+                foreach (FlexResource r in curtailResources) { r.Remaining = r.Capacity; r.Used = 0; r.Allocations = new List<(Int32, Double)>(); }
+                pass = RunAllocationPass(demand, tariff, periodHours, limit, dischargeResources, chargeResources, curtailResources, cap);
             }
 
             return pass;
         }
 
-        // A single shave-then-replenish pass. `perAssetDischargeCap` is null for the default
-        // (unbalanced) aggregate-pool behaviour; otherwise it caps each asset's discharge usage and
-        // its charge resources only ever recharge that same asset's own discharge. The cap
-        // dictionary itself is read-only here (a working copy is decremented instead) so the same
-        // instance can be reused, and re-inspected, across repeated calls by the balancing loop above.
+        // Caps a single period's incremental allocation to a resource so the energy already
+        // committed to it *in that same period* plus this new amount never implies a power
+        // draw/injection above the asset's own powerMax (W) rating - a constraint on rate,
+        // independent of (and tighter in a single period than) its total energy capacity. A
+        // resource can gather more than one allocation for the same period across the shave and
+        // arbitrage phases below, so this re-sums whatever's already been recorded for period t
+        // rather than assuming at most one prior allocation. PowerMax <= 0 (i.e. not supplied -
+        // also C#'s default for an unset Double field) is treated as unconstrained.
+        private Double PowerHeadroomWh(FlexResource r, Int32 t, Double periodHours)
+        {
+            if (r.PowerMax <= 0) return Double.PositiveInfinity;
+            Double usedThisPeriod = 0;
+            foreach (var a in r.Allocations) if (a.Period == t) usedThisPeriod += a.Wh;
+            return Math.Max(0, r.PowerMax * periodHours - usedThisPeriod);
+        }
+
+        // A single shave-then-replenish-then-curtail pass. `perAssetDischargeCap` is null for the
+        // default (unbalanced) aggregate-pool behaviour; otherwise it caps each asset's discharge
+        // usage and its charge resources only ever recharge that same asset's own discharge. The
+        // cap dictionary itself is read-only here (a working copy is decremented instead) so the
+        // same instance can be reused, and re-inspected, across repeated calls by the balancing
+        // loop above. Curtailment resources are unaffected by balancing - they're a last-resort,
+        // one-way demand reduction, not energy storage with a recharge obligation.
         private (Double[] GridImport, Double[] Unserved, Double TotalCost, Double BaselineCost, Double ToReplenish) RunAllocationPass(
             Double[] demand, Double[] tariff, Double periodHours, Double limit,
-            List<FlexResource> dischargeResources, List<FlexResource> chargeResources,
+            List<FlexResource> dischargeResources, List<FlexResource> chargeResources, List<FlexResource> curtailResources,
             Dictionary<String, Double> perAssetDischargeCap)
         {
             Boolean balanced = perAssetDischargeCap != null;
@@ -1501,6 +1533,8 @@ namespace IO.Swagger.Controllers
                     if (deficitWh <= 0) break;
                     if (r.Remaining <= 0 || t < r.EligibleStart || t > r.EligibleEnd) continue;
                     Double use = Math.Min(deficitWh, r.Remaining);
+                    use = Math.Min(use, PowerHeadroomWh(r, t, periodHours));
+                    if (use <= 0) continue;
                     if (balanced)
                     {
                         Double cap = remainingBalancedDischargeCap.TryGetValue(r.ChessId ?? "", out Double c) ? c : 0;
@@ -1520,6 +1554,41 @@ namespace IO.Swagger.Controllers
                 gridImport[t] = importWh;
                 unserved[t] = Math.Max(0, importWh - limit * periodHours);
                 totalCost += tariff[t] / 1000.0 * importWh;
+            }
+
+            // Arbitrage: the shave above only covers genuine deficit (demand over the limit) - but
+            // any period where demand is already under the limit, or a deficit period already
+            // shaved down to it, can still have import displaced further whenever a resource is
+            // cheaper than that period's tariff (currency/kWh, or gCO2/kWh for "Minimise carbon" -
+            // the comparison holds either way). That's a real saving beyond what the hard limit
+            // strictly requires, so it's always worth taking. Process periods priciest-tariff-first
+            // (maximise savings per Wh of scarce resource) and resources cheapest-first (as
+            // elsewhere) - dischargeResources is already sorted ascending by CostPerWh, so once one
+            // resource isn't profitable in a period, no later (pricier) one will be either.
+            foreach (Int32 t in Enumerable.Range(0, periods).OrderByDescending(tt => tariff[tt]))
+            {
+                foreach (FlexResource r in dischargeResources)
+                {
+                    if (gridImport[t] <= 0) break;
+                    if (r.Remaining <= 0 || t < r.EligibleStart || t > r.EligibleEnd) continue;
+                    if (r.CostPerWh >= tariff[t] / 1000.0) break;
+                    Double use = Math.Min(gridImport[t], r.Remaining);
+                    use = Math.Min(use, PowerHeadroomWh(r, t, periodHours));
+                    if (use <= 0) continue;
+                    if (balanced)
+                    {
+                        Double cap = remainingBalancedDischargeCap.TryGetValue(r.ChessId ?? "", out Double c) ? c : 0;
+                        use = Math.Min(use, cap);
+                        if (use <= 0) continue;
+                    }
+                    r.Remaining -= use;
+                    r.Used += use;
+                    r.Allocations.Add((t, use));
+                    gridImport[t] -= use;
+                    totalCost -= tariff[t] / 1000.0 * use;
+                    totalCost += use * r.CostPerWh;
+                    if (balanced) remainingBalancedDischargeCap[r.ChessId ?? ""] -= use;
+                }
             }
 
             // Non-balanced: a single shared pool - any charge resource may repay any asset's
@@ -1566,10 +1635,14 @@ namespace IO.Swagger.Controllers
                 {
                     if (toReplenish <= 0 || headroomWh <= 0) break;
                     if (r.Remaining <= 0 || t < r.EligibleStart || t > r.EligibleEnd) continue;
+                    // A charge-only asset (no discharge resources of its own at all) never appears
+                    // in remainingToReplenishByAsset, since that's built from dischargeResources -
+                    // rather than block its charge capacity entirely for having nothing of its own
+                    // to repay, let it draw from the shared leftover pool like it would unbalanced.
                     Double assetCap = balanced
-                        ? (remainingToReplenishByAsset.TryGetValue(r.ChessId ?? "", out Double rem) ? rem : 0)
+                        ? (remainingToReplenishByAsset.TryGetValue(r.ChessId ?? "", out Double rem) ? rem : toReplenish)
                         : toReplenish;
-                    Double use = new[] { headroomWh, r.Remaining, toReplenish, assetCap }.Min();
+                    Double use = new[] { headroomWh, r.Remaining, toReplenish, assetCap, PowerHeadroomWh(r, t, periodHours) }.Min();
                     if (use > 0)
                     {
                         String key = GroupKey(r);
@@ -1594,7 +1667,15 @@ namespace IO.Swagger.Controllers
                     r.Allocations.Add((t, use));
                     headroomWh -= use;
                     toReplenish -= use;
-                    if (balanced) remainingToReplenishByAsset[r.ChessId ?? ""] -= use;
+                    if (balanced)
+                    {
+                        // Indexer-set on a missing key is fine (just adds it), but `dict[key] -=
+                        // use` also reads via the indexer first, which throws if the key isn't
+                        // already present - true for a charge-only asset using the shared-pool
+                        // fallback above, since it was never seeded into this dictionary.
+                        Double existingReplenish = remainingToReplenishByAsset.TryGetValue(r.ChessId ?? "", out Double rv) ? rv : 0;
+                        remainingToReplenishByAsset[r.ChessId ?? ""] = existingReplenish - use;
+                    }
                     chargeByPeriod[GroupKey(r)][t] += use;
                     chargedThisPeriod[t] += use;
                     gridImport[t] += use;
@@ -1603,20 +1684,51 @@ namespace IO.Swagger.Controllers
                 }
             }
 
+            // Last resort: whatever's still unserved after shave+replenish, bring in curtailment
+            // capacity (cheapest first) to cut it directly - it reduces demand the same way
+            // discharge reduces import, but with no storage behind it there's nothing to recharge
+            // afterwards, so it's independent of the balance logic above.
+            foreach (FlexResource r in curtailResources)
+            {
+                for (Int32 t = 0; t < periods; t++)
+                {
+                    if (unserved[t] <= 0) continue;
+                    if (r.Remaining <= 0 || t < r.EligibleStart || t > r.EligibleEnd) continue;
+                    Double use = Math.Min(unserved[t], r.Remaining);
+                    use = Math.Min(use, PowerHeadroomWh(r, t, periodHours));
+                    if (use <= 0) continue;
+                    r.Remaining -= use;
+                    r.Used += use;
+                    r.Allocations.Add((t, use));
+                    gridImport[t] -= use;
+                    unserved[t] -= use;
+                    totalCost -= tariff[t] / 1000.0 * use;
+                    totalCost += use * r.CostPerWh;
+                }
+            }
+
             return (gridImport, unserved, totalCost, baselineCost, toReplenish);
         }
 
-        // Build the concrete per-CHESS schedule from a resource's allocations, merging
-        // consecutive periods allocated to the same resource into a single window.
+        // Build the concrete per-CHESS schedule from each resource's allocations, merging
+        // consecutive periods allocated to the same resource into a single window, then
+        // consolidating across resources: an asset can be backed by more than one underlying
+        // FlexResource (e.g. one matched via the AAS query's ForceDischarge template entry and
+        // another via a different one), which otherwise surfaces as several separate, sometimes
+        // time-overlapping, schedule entries for the same asset. MergeSequentialWindows folds any
+        // windows for the same asset and status that are sequential or overlapping in time into a
+        // single window, so each asset gets at most one schedule entry.
         private List<CHESSStatus> BuildSchedules(IEnumerable<FlexResource> resources, Double periodHours, String recurrence)
         {
-            List<CHESSStatus> schedules = new List<CHESSStatus>();
+            Dictionary<String, List<IoT.Services.ChessStatus>> windowsByAsset = new Dictionary<String, List<IoT.Services.ChessStatus>>();
             foreach (FlexResource r in resources)
             {
                 if (r.Used <= 0) continue;
                 r.Allocations.Sort((a, b) => a.Period.CompareTo(b.Period));
 
-                List<IoT.Services.ChessStatus> windows = new List<IoT.Services.ChessStatus>();
+                List<IoT.Services.ChessStatus> windows;
+                if (!windowsByAsset.TryGetValue(r.ChessId, out windows)) windowsByAsset[r.ChessId] = windows = new List<IoT.Services.ChessStatus>();
+
                 Int32 runStart = r.Allocations[0].Period;
                 Int32 runEnd = runStart;
                 Double runWh = r.Allocations[0].Wh;
@@ -1628,10 +1740,61 @@ namespace IO.Swagger.Controllers
                     runStart = a.Period; runEnd = a.Period; runWh = a.Wh;
                 }
                 windows.Add(BuildWindow(r.Entry, runStart, runEnd, runWh, periodHours, recurrence));
+            }
 
-                schedules.Add(new CHESSStatus { identifier = r.ChessId, id = r.ChessId, status = windows.ToArray() });
+            List<CHESSStatus> schedules = new List<CHESSStatus>();
+            foreach (var kv in windowsByAsset)
+            {
+                schedules.Add(new CHESSStatus { identifier = kv.Key, id = kv.Key, status = MergeSequentialWindows(kv.Value).ToArray() });
             }
             return schedules;
+        }
+
+        private Int32 ParseMinutes(String hhmm)
+        {
+            Int32 h = Int32.Parse(hhmm.Substring(0, 2));
+            Int32 m = Int32.Parse(hhmm.Substring(3, 2));
+            return h * 60 + m;
+        }
+
+        // Folds windows that are sequential or overlapping in time *and* share the same status
+        // (e.g. two ForceDischarge windows contributed by different underlying resources that both
+        // cover, say, 05:00) into a single window spanning their combined range, summing their Wh -
+        // so a caller never sees an asset fragmented across near-duplicate windows just because the
+        // allocator drew on more than one underlying resource to serve it.
+        private List<IoT.Services.ChessStatus> MergeSequentialWindows(List<IoT.Services.ChessStatus> windows)
+        {
+            List<IoT.Services.ChessStatus> merged = new List<IoT.Services.ChessStatus>();
+            foreach (var group in windows.GroupBy(w => w.status))
+            {
+                List<IoT.Services.ChessStatus> sorted = group.OrderBy(w => ParseMinutes(w.starttime)).ToList();
+                IoT.Services.ChessStatus current = null;
+                Int32 currentEndMinutes = 0;
+                Double currentWh = 0;
+                foreach (IoT.Services.ChessStatus w in sorted)
+                {
+                    Int32 startMinutes = ParseMinutes(w.starttime);
+                    Int32 endMinutes = ParseMinutes(w.endtime);
+                    Double wh = Double.Parse(w.capacity);
+                    if (current != null && startMinutes <= currentEndMinutes)
+                    {
+                        currentEndMinutes = Math.Max(currentEndMinutes, endMinutes);
+                        currentWh += wh;
+                        current.endtime = FormatHour(currentEndMinutes / 60.0);
+                        current.capacity = currentWh.ToString();
+                        current.capacityEnd = currentWh;
+                    }
+                    else
+                    {
+                        if (current != null) merged.Add(current);
+                        current = w;
+                        currentEndMinutes = endMinutes;
+                        currentWh = wh;
+                    }
+                }
+                if (current != null) merged.Add(current);
+            }
+            return merged.OrderBy(w => ParseMinutes(w.starttime)).ToList();
         }
 
         // Dispatch a computed schedule to each affected CHESS via the EMS adapter's
@@ -1730,68 +1893,68 @@ namespace IO.Swagger.Controllers
                 css = Array.Empty<CHESSStatus>();
             }
 
-            // 2) Flatten into individually dispatchable resources, cheapest cost-per-Wh first.
+            // 2) Flatten into individually dispatchable resources, cheapest cost-per-Wh first -
+            //    skipping any CHESS id the caller has marked unavailable for this run (e.g. a
+            //    "re-run excluding selected" risk-scenario comparison).
+            HashSet<String> unavailableChessIds = new HashSet<String>(
+                (body.UnavailableChessIds ?? Array.Empty<String>()).Where(id => id != null),
+                StringComparer.OrdinalIgnoreCase);
             List<FlexResource> dischargeResources = new List<FlexResource>();
             List<FlexResource> chargeResources = new List<FlexResource>();
+            // Curtailment (e.g. an EV charger slowing/pausing its own load) directly reduces
+            // demand, the same way discharge does - but unlike discharge it isn't drawn from any
+            // stored energy, so it's kept out of the charge/discharge balance entirely and only
+            // brought in as a last resort, after shave+replenish, for whatever's still unserved.
+            List<FlexResource> curtailResources = new List<FlexResource>();
 
             foreach (CHESSStatus chess in css)
             {
-                if (chess.status == null) continue;
+                if (chess.status == null || unavailableChessIds.Contains(chess.id)) continue;
                 foreach (IoT.Services.ChessStatus entry in chess.status)
                 {
-                    if (entry.priority >= 10 || Double.Parse(entry.capacity) <= 0) continue;
+                    if (entry.priority >= 10 || entry.capacityMax <= 0) continue;
+                    String statusLower = entry.status?.ToLower() ?? "";
                     FlexResource r = new FlexResource
                     {
                         ChessId = chess.id,
                         Entry = entry,
-                        Capacity = Double.Parse(entry.capacity),                        
-                        Remaining =  Double.Parse(entry.capacity),
+                        Capacity = entry.capacityMax,
+                        Remaining =  entry.capacityMax,
                         CostPerWh = CostPerWh(entry),
-                        IsDischarge = entry.status != null && entry.status.ToLower().Contains("discharge")
+                        PowerMax = entry.powerMax,
+                        IsDischarge = statusLower.Contains("discharge")
                     };
-                    if (r.IsDischarge) dischargeResources.Add(r); else chargeResources.Add(r);
+                    if (statusLower.Contains("curtail")) curtailResources.Add(r);
+                    else if (r.IsDischarge) dischargeResources.Add(r);
+                    else chargeResources.Add(r);
                 }
             }
             dischargeResources = dischargeResources.OrderBy(r => r.CostPerWh).ToList();
             chargeResources = chargeResources.OrderBy(r => r.CostPerWh).ToList();
+            curtailResources = curtailResources.OrderBy(r => r.CostPerWh).ToList();
 
-       
-            var allocation = AllocateDayAhead(body.Demand, body.Tariff, periodHours, limit, dischargeResources, chargeResources, body.BalanceAssets);
-            while (true)
-            {
-                
-               limit -= 5000;
-                
-                // 3) Shave every period where forecast demand exceeds the limit using the cheapest
-                //    available discharge capacity first, then replenish the energy used during the
-                //    cheapest-tariff periods that still have headroom under the limit.
-              
-                foreach (FlexResource fr in dischargeResources) 
-                {
-                    fr.Remaining = fr.Capacity;
-                    fr.Used = 0;
-                    fr.Allocations = new List<(Int32, Double)>();
-                }
-                foreach (FlexResource fr in chargeResources)  
-                {
-                    fr.Remaining = fr.Capacity;
-                    fr.Used = 0;
-                    fr.Allocations = new List<(Int32, Double)>();
-                }
-                var nextAllocation = AllocateDayAhead(body.Demand, body.Tariff, periodHours, limit, dischargeResources, chargeResources, body.BalanceAssets);
-                Console.WriteLine("Cost " + nextAllocation.TotalCost);
-                if (nextAllocation.TotalCost < allocation.TotalCost && limit > 5000)
-                {
-                    allocation = nextAllocation;
-                    
-                } else break;
-                
 
-            }
+            // 3) Shave every period where forecast demand exceeds the (actual, caller-specified)
+            //    limit using the cheapest available discharge capacity first, then replenish the
+            //    energy used during the cheapest-tariff periods that still have headroom under the
+            //    limit, then curtail whatever's still unserved using the cheapest available
+            //    curtailment capacity.
+            //
+            // This used to be wrapped in a loop that artificially lowered `limit` well below what
+            // the caller actually configured, repeatedly, keeping whichever lower (fictitious)
+            // limit produced the lowest total cost - a crude way to use cheap flexibility beyond
+            // the strict minimum needed to respect the real limit. But because the shave loop
+            // always drains the cheapest resource first, pushing the limit artificially low just
+            // keeps feeding more deficit to a single resource; once curtailment gives it a cheap
+            // way to dispose of whatever's left unserved, the exploration has every incentive to
+            // push the limit absurdly low and let one resource plus curtailment handle everything,
+            // never actually calling on the rest of the fleet. Running once, at the real limit,
+            // guarantees every available resource is actually considered.
+            var allocation = AllocateDayAhead(body.Demand, body.Tariff, periodHours, limit, dischargeResources, chargeResources, curtailResources, body.BalanceAssets);
 
             // 4) Build the concrete per-CHESS schedule from the allocations above, merging
             //    consecutive periods allocated to the same resource into a single window.
-            List<CHESSStatus> schedules = BuildSchedules(dischargeResources.Concat(chargeResources), periodHours, recurrence);
+            List<CHESSStatus> schedules = BuildSchedules(dischargeResources.Concat(chargeResources).Concat(curtailResources), periodHours, recurrence);
 
             // 5) Dispatch the resulting schedule to each CHESS via the EMS adapter.
             if (body.Dispatch)

@@ -252,7 +252,7 @@ namespace IO.Swagger.Controllers
 
             // 2) Shave/replenish, then build and (optionally) dispatch the resulting schedule -
             //    identical to /run/dayahead from this point on.
-            var allocation = AllocateDayAhead(body.Demand, body.Tariff, periodHours, limit, dischargeResources, chargeResources);
+            var allocation = AllocateDayAhead(body.Demand, body.Tariff, periodHours, limit, dischargeResources, chargeResources, new List<FlexResource>());
             List<CHESSStatus> schedules = BuildSchedules(dischargeResources.Concat(chargeResources), periodHours, recurrence);
 
             if (body.Dispatch)
