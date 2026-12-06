@@ -1975,7 +1975,39 @@ namespace IO.Swagger.Controllers
             // never actually calling on the rest of the fleet. Running once, at the real limit,
             // guarantees every available resource is actually considered.
             var allocation = AllocateDayAhead(body.Demand, body.Tariff, periodHours, limit, dischargeResources, chargeResources, curtailResources, body.BalanceAssets);
+  
+            while (true)
+            {
+                
+               limit -= 5000;
+                
+                // 3) Shave every period where forecast demand exceeds the limit using the cheapest
+                //    available discharge capacity first, then replenish the energy used during the
+                //    cheapest-tariff periods that still have headroom under the limit.
+              
+                foreach (FlexResource fr in dischargeResources) 
+                {
+                    fr.Remaining = fr.Capacity;
+                    fr.Used = 0;
+                    fr.Allocations = new List<(Int32, Double)>();
+                }
+                foreach (FlexResource fr in chargeResources)  
+                {
+                    fr.Remaining = fr.Capacity;
+                    fr.Used = 0;
+                    fr.Allocations = new List<(Int32, Double)>();
+                }
+                var nextAllocation = AllocateDayAhead(body.Demand, body.Tariff, periodHours, limit, dischargeResources, chargeResources, curtailResources, body.BalanceAssets);
+                Console.WriteLine("Cost " + nextAllocation.TotalCost);
+                if (nextAllocation.TotalCost < allocation.TotalCost && limit > 5000)
+                {
+                    allocation = nextAllocation;
+                    
+                } else break;
+                
 
+            }
+  
             // 4) Build the concrete per-CHESS schedule from the allocations above, merging
             //    consecutive periods allocated to the same resource into a single window.
             List<CHESSStatus> schedules = BuildSchedules(dischargeResources.Concat(chargeResources).Concat(curtailResources), periodHours, recurrence);
