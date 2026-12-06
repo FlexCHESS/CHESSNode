@@ -1997,6 +1997,12 @@ namespace IO.Swagger.Controllers
                     fr.Used = 0;
                     fr.Allocations = new List<(Int32, Double)>();
                 }
+                foreach (FlexResource fr in curtailResources)  
+                {
+                    fr.Remaining = fr.Capacity;
+                    fr.Used = 0;
+                    fr.Allocations = new List<(Int32, Double)>();
+                }
                 var nextAllocation = AllocateDayAhead(body.Demand, body.Tariff, periodHours, limit, dischargeResources, chargeResources, curtailResources, body.BalanceAssets);
                 Console.WriteLine("Cost " + nextAllocation.TotalCost);
                 if (nextAllocation.TotalCost < allocation.TotalCost && limit > 5000)
