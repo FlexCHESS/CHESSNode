@@ -1896,16 +1896,20 @@ namespace IO.Swagger.Controllers
             // 2) Flatten into individually dispatchable resources, cheapest cost-per-Wh first -
             //    skipping any CHESS id the caller has marked unavailable for this run (e.g. a
             //    "re-run excluding selected" risk-scenario comparison).
+            //
+            //    A single physical asset can match more than one template row and so report more
+            //    than one status entry for the same direction (e.g. two "Discharge" entries for
+            //    the same chess.id) - treating each as an independently dispatchable FlexResource
+            //    would let the scheduler draw up to two capacityMax/powerMax ceilings from one
+            //    asset in the same interval, which isn't physically possible. So entries are
+            //    deduped down to one FlexResource per asset per direction first, keeping whichever
+            //    matched entry reports the largest capacityMax as that asset's real ceiling.
             HashSet<String> unavailableChessIds = new HashSet<String>(
                 (body.UnavailableChessIds ?? Array.Empty<String>()).Where(id => id != null),
                 StringComparer.OrdinalIgnoreCase);
-            List<FlexResource> dischargeResources = new List<FlexResource>();
-            List<FlexResource> chargeResources = new List<FlexResource>();
-            // Curtailment (e.g. an EV charger slowing/pausing its own load) directly reduces
-            // demand, the same way discharge does - but unlike discharge it isn't drawn from any
-            // stored energy, so it's kept out of the charge/discharge balance entirely and only
-            // brought in as a last resort, after shave+replenish, for whatever's still unserved.
-            List<FlexResource> curtailResources = new List<FlexResource>();
+
+            Dictionary<(String Direction, String ChessId), IoT.Services.ChessStatus> bestEntryByAssetDirection =
+                new Dictionary<(String, String), IoT.Services.ChessStatus>();
 
             foreach (CHESSStatus chess in css)
             {
@@ -1914,20 +1918,40 @@ namespace IO.Swagger.Controllers
                 {
                     if (entry.priority >= 10 || entry.capacityMax <= 0) continue;
                     String statusLower = entry.status?.ToLower() ?? "";
-                    FlexResource r = new FlexResource
-                    {
-                        ChessId = chess.id,
-                        Entry = entry,
-                        Capacity = entry.capacityMax,
-                        Remaining =  entry.capacityMax,
-                        CostPerWh = CostPerWh(entry),
-                        PowerMax = entry.powerMax,
-                        IsDischarge = statusLower.Contains("discharge")
-                    };
-                    if (statusLower.Contains("curtail")) curtailResources.Add(r);
-                    else if (r.IsDischarge) dischargeResources.Add(r);
-                    else chargeResources.Add(r);
+                    String direction = statusLower.Contains("curtail") ? "curtail"
+                        : statusLower.Contains("discharge") ? "discharge" : "charge";
+                    var key = (direction, chess.id);
+                    if (!bestEntryByAssetDirection.TryGetValue(key, out IoT.Services.ChessStatus existing)
+                        || entry.capacityMax > existing.capacityMax)
+                        bestEntryByAssetDirection[key] = entry;
                 }
+            }
+
+            List<FlexResource> dischargeResources = new List<FlexResource>();
+            List<FlexResource> chargeResources = new List<FlexResource>();
+            // Curtailment (e.g. an EV charger slowing/pausing its own load) directly reduces
+            // demand, the same way discharge does - but unlike discharge it isn't drawn from any
+            // stored energy, so it's kept out of the charge/discharge balance entirely and only
+            // brought in as a last resort, after shave+replenish, for whatever's still unserved.
+            List<FlexResource> curtailResources = new List<FlexResource>();
+
+            foreach (var kv in bestEntryByAssetDirection)
+            {
+                String direction = kv.Key.Direction;
+                IoT.Services.ChessStatus entry = kv.Value;
+                FlexResource r = new FlexResource
+                {
+                    ChessId = kv.Key.ChessId,
+                    Entry = entry,
+                    Capacity = entry.capacityMax,
+                    Remaining = Double.Parse(entry.capacity), //entry.capacityMax,
+                    CostPerWh = CostPerWh(entry),
+                    PowerMax = entry.powerMax,
+                    IsDischarge = direction == "discharge"
+                };
+                if (direction == "curtail") curtailResources.Add(r);
+                else if (direction == "discharge") dischargeResources.Add(r);
+                else chargeResources.Add(r);
             }
             dischargeResources = dischargeResources.OrderBy(r => r.CostPerWh).ToList();
             chargeResources = chargeResources.OrderBy(r => r.CostPerWh).ToList();
