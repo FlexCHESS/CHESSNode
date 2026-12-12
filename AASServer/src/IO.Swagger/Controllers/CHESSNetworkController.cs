@@ -1954,7 +1954,7 @@ namespace IO.Swagger.Controllers
                     ChessId = kv.Key.ChessId,
                     Entry = entry,
                     Capacity = entry.capacityMax,
-                    Remaining = Double.Parse(entry.capacity), //entry.capacityMax,
+                    Remaining = entry.capacityMax,
                     CostPerWh = CostPerWh(entry),
                     PowerMax = entry.powerMax,
                     IsDischarge = direction == "discharge"
@@ -2015,7 +2015,7 @@ namespace IO.Swagger.Controllers
                 }
                 var nextAllocation = AllocateDayAhead(body.Demand, body.Tariff, periodHours, limit, dischargeResources, chargeResources, curtailResources, body.BalanceAssets);
                 Console.WriteLine("Cost " + nextAllocation.TotalCost);
-                if (nextAllocation.TotalCost < allocation.TotalCost && limit > 5000)
+                if (nextAllocation.TotalCost <= allocation.TotalCost && limit > 5000)
                 {
                     allocation = nextAllocation;
                     
