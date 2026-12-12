@@ -85,18 +85,22 @@ Environment variables read at startup (`Program.cs`):
 
 ## Day-ahead cost-minimising optimiser
 
-`POST /run/dayahead` (`CHESSNetworkController.runDayAheadPost`) computes a day-ahead
-charge/discharge/curtailment schedule that keeps predicted grid import at or below a maximum
-power demand limit while minimising predicted cost, then dispatches the resulting schedule to
-each affected CHESS through the EMS adapter.
-
 It queries the EMS adapter's `/current` operation once for the day's available flexible
-capacity (each asset's available Wh and its per-cycle degradation cost), then greedily:
+capacity (each asset's available Wh and its per-cycle degradation cost). A single physical asset
+can match more than one status template row and so report more than one entry for the same
+direction (e.g. two "Discharge" entries for the same CHESS id) - these are deduped down to one
+dispatchable resource per asset per direction first, keeping whichever matched entry reports the
+largest capacity as that asset's real ceiling. The allocator then greedily:
 
 1. shaves every period where forecast demand exceeds the limit using the cheapest available
    discharge capacity first, and
 2. replenishes the energy used during the cheapest-tariff periods that still have headroom
    under the limit.
+
+A period where any asset discharges can never also have another (or the same) asset charging -
+one asset drawing from the grid while another feeds into it in the same period isn't a sensible
+fleet schedule, even if each move would be individually profitable - so discharge (shave, then
+cost-arbitrage) always runs before any charge/replenishment is considered for that period.
 
 By default, only the *aggregate* total discharged across every asset is guaranteed to be
 recharged - it doesn't matter which asset's charge capacity supplies it, so one asset can end
@@ -111,6 +115,7 @@ each CHESS that was allocated capacity (unless `Dispatch` is set to `false`, whi
 computed plan without setting it). This is the same `/current` + `/status` pattern already used
 by the real-time `/run` + EMS `polling()` loop, applied ahead of time over a forecast instead of
 live telemetry.
+
 
 Example request (24 hourly periods, a 5kW site import limit, and a day-ahead tariff):
 
