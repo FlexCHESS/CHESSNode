@@ -13,7 +13,11 @@ import { TariffInteroperabilityApiError } from "./tariffInteroperability";
 
 const MOCK_TARIFF_ID = "mock-day-ahead-tracker";
 
-function syntheticHalfHourlyRates(dayStart: Date): { valid_from: string; valid_to: string; unit_price: number }[] {
+// `windowStart` is when the rolling 24h window begins (see fetchMockTariffDetail) - `hour` is
+// still computed relative to that window's own start (not wall-clock midnight), since the
+// illustrative morning/evening peak shape only needs a plausible 24h cycle, not real time-of-day
+// alignment.
+function syntheticHalfHourlyRates(windowStart: Date): { valid_from: string; valid_to: string; unit_price: number }[] {
   const rates: { valid_from: string; valid_to: string; unit_price: number }[] = [];
   for (let slot = 0; slot < 48; slot++) {
     const hour = slot / 2;
@@ -25,7 +29,7 @@ function syntheticHalfHourlyRates(dayStart: Date): { valid_from: string; valid_t
     const eveningPeak = 0.18 * Math.exp(-((hour - 18) ** 2) / 6);
     const unitPrice = Math.round((base + morningPeak + eveningPeak) * 10000) / 10000;
 
-    const from = new Date(dayStart.getTime() + slot * 30 * 60 * 1000);
+    const from = new Date(windowStart.getTime() + slot * 30 * 60 * 1000);
     const to = new Date(from.getTime() + 30 * 60 * 1000);
     rates.push({ valid_from: from.toISOString(), valid_to: to.toISOString(), unit_price: unitPrice });
   }
@@ -53,7 +57,9 @@ export async function fetchMockTariffDetail(tariffId: string): Promise<TiTariffD
   }
 
   const now = new Date();
-  const dayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1));
+  // Generates a rolling next-24h window starting right now, same as the real fetch
+  // (fetchDayAheadTiTariff) requests - not a fixed calendar day.
+  const windowStart = now;
 
   return {
     name: "Mock Day-Ahead Tracker (TI Phase 1a preview)",
@@ -61,13 +67,13 @@ export async function fetchMockTariffDetail(tariffId: string): Promise<TiTariffD
       "Synthetic half-hourly dynamic tariff standing in for a real TI Energy Supplier endpoint - " +
       "no supplier is live on the Tariff Interoperability API yet (Phase 1a go-live: 18 Feb 2027).",
     last_modified: now.toISOString(),
-    valid_from: dayStart.toISOString(),
-    sellable_from: dayStart.toISOString(),
+    valid_from: windowStart.toISOString(),
+    sellable_from: windowStart.toISOString(),
     tariff_type: "dynamic",
     fuel_type: "E",
     standing_charge: 0.45,
     percentage_green: 0,
-    rates: syntheticHalfHourlyRates(dayStart).map((r) => ({
+    rates: syntheticHalfHourlyRates(windowStart).map((r) => ({
       type_of_use: "general",
       valid_from: r.valid_from,
       valid_to: r.valid_to,

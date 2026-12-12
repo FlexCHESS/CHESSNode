@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import type { ChessStatusProfile, ChessStatusWindow } from "../types";
 import { statusColor, STATUS_ORDER } from "../statusColors";
 import { toMinutes, formatWh, formatMoney } from "../lib/time";
@@ -70,12 +70,30 @@ function AssetRow({
 export function FlexibilityTimeline({ profiles }: { profiles: ChessStatusProfile[] }) {
   const [tooltip, setTooltip] = useState<TooltipState | null>(null);
   const [wrapRef, setWrapRef] = useState<HTMLDivElement | null>(null);
+  const tooltipRef = useRef<HTMLDivElement | null>(null);
 
   function handleHover(e: React.MouseEvent, w: ChessStatusWindow) {
     if (!wrapRef) return;
     const rect = wrapRef.getBoundingClientRect();
     setTooltip({ x: e.clientX - rect.left, y: e.clientY - rect.top, window: w });
   }
+
+  // The tooltip's height varies with its content (e.g. the Cycle cost row only shows for
+  // priced windows), so its viewport overflow can't be known until after it's rendered - measure
+  // the actual box post-render and nudge it back on-screen rather than letting rows below the
+  // fold (or off the right edge) go entirely unseen, which otherwise reads as "missing" data
+  // rather than a clipped tooltip.
+  useLayoutEffect(() => {
+    const el = tooltipRef.current;
+    if (!tooltip || !el) return;
+    el.style.transform = "";
+    const rect = el.getBoundingClientRect();
+    const overflowX = rect.right - window.innerWidth;
+    const overflowY = rect.bottom - window.innerHeight;
+    const dx = overflowX > 0 ? -(overflowX + 8) : 0;
+    const dy = overflowY > 0 ? -(overflowY + 8) : 0;
+    if (dx || dy) el.style.transform = `translate(${dx}px, ${dy}px)`;
+  }, [tooltip]);
 
   if (!profiles.length) {
     return <div className="empty-state">No flexibility schedule available.</div>;
@@ -121,7 +139,7 @@ export function FlexibilityTimeline({ profiles }: { profiles: ChessStatusProfile
       </div>
 
       {tooltip && (
-        <div className="timeline-tooltip" style={{ left: tooltip.x + 12, top: tooltip.y - 10 }}>
+        <div ref={tooltipRef} className="timeline-tooltip" style={{ left: tooltip.x + 12, top: tooltip.y - 10 }}>
           <div className="tt-title">
             {tooltip.window.status} - {tooltip.window.starttime}–{tooltip.window.endtime}
           </div>

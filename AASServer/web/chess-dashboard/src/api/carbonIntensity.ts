@@ -13,12 +13,13 @@ export interface CarbonForecastPeriod {
 }
 
 // The API takes a datetime path segment and returns the 48 half-hour periods
-// starting from it ("fw24h" = forward 24h). Starting from the next UTC
-// midnight gives the full day-ahead profile for "tomorrow".
-function nextMidnightUtcIso(): string {
+// starting from it ("fw24h" = forward 24h) - starting from right now gives a
+// genuine rolling next-24h forecast, matching the day-ahead scheduler's own
+// period 0 (see CHESSNetworkController.BuildWindow's PlanStart), rather than
+// always "tomorrow"'s fixed calendar day regardless of when this is called.
+function nowUtcIso(): string {
   const now = new Date();
-  const next = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1));
-  return `${next.toISOString().slice(0, 16)}Z`; // "YYYY-MM-DDTHH:mmZ"
+  return `${now.toISOString().slice(0, 16)}Z`; // "YYYY-MM-DDTHH:mmZ"
 }
 
 // `postcodeArea` is the outward code only (e.g. "RG10", "SW1", "EH1") - the
@@ -27,7 +28,7 @@ export async function fetchDayAheadCarbonIntensity(postcodeArea: string): Promis
   const area = postcodeArea.trim().toUpperCase();
   if (!area) throw new CarbonApiError("A postcode area is required.");
 
-  const from = nextMidnightUtcIso();
+  const from = nowUtcIso();
   const url = `${CARBON_API_BASE}/regional/intensity/${from}/fw24h/postcode/${encodeURIComponent(area)}`;
   const res = await fetch(url);
   if (!res.ok) {

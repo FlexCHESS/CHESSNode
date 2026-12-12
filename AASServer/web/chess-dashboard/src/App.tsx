@@ -130,8 +130,8 @@ function App() {
                 lowest-carbon) available flexibility, then <code>POST /opt/1.0.0/run</code> on the resulting schedule
                 for a per-priority-level cost/carbon breakdown. "Minimise cost" uses either the static Ofgem price
                 cap unit rate (UtilityPrices.co.uk API, by GB region) or a Tariff Interoperability API preview
-                (mocked - no GB supplier has a live endpoint yet); any other objective uses tomorrow's regional
-                carbon intensity forecast (National Grid ESO Carbon Intensity API, by postcode) instead.
+                (mocked - no GB supplier has a live endpoint yet); any other objective uses the next 24h's
+                regional carbon intensity forecast (National Grid ESO Carbon Intensity API, by postcode) instead.
               </p>
             </div>
             <DayAheadPanel capabilities={capabilities} statusProfiles={statusProfiles} onDispatched={reload} />

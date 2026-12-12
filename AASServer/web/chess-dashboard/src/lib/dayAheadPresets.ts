@@ -1,7 +1,9 @@
-// Sample next-day demand forecasts, hourly (24 periods), for populating the
-// Day-ahead tab's demand input. Shapes are illustrative only - live mode
-// users would source these from their own demand forecast feed. Neither the
-// cost nor the carbon profile is generated here any more: "Minimise cost"
+// Sample demand forecasts, hourly (24 periods, index 0 = 00:00 UTC), for
+// populating the Day-ahead tab's demand input. DayAheadPanel re-anchors this
+// to the current hour before use (see rotateToCurrentHour in ../lib/time.ts),
+// same as it does for the real per-asset fleet forecast - these are just
+// illustrative shapes, not tied to any particular real calendar day. Neither
+// the cost nor the carbon profile is generated here any more: "Minimise cost"
 // fetches the current Ofgem price cap unit rate from the UtilityPrices.co.uk
 // API (see ../api/utilityPrices.ts) for the GB region the user picks, and any
 // other objective fetches a real carbon intensity forecast from the National

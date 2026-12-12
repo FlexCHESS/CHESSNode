@@ -143,6 +143,11 @@ export interface DayAheadRequest {
   // rather than any charge capacity across the fleet. Default false: only the aggregate total
   // discharged across every asset is guaranteed to be recharged.
   BalanceAssets?: boolean;
+  // The real-world instant period 0 corresponds to - ISO 8601, defaults server-side to now (UTC)
+  // if omitted, so by default the schedule starts from the current time rather than always
+  // midnight. Later periods roll forward from this anchor and, once the horizon crosses midnight,
+  // the generated windows' starttime/endtime wrap past "00:00" rather than clamping at "23:59".
+  PlanStart?: string;
 }
 
 // NOTE: DayAheadPeriod/DayAheadResult are plain POCOs (unlike OptimiserResultOption,
@@ -170,6 +175,8 @@ export interface DayAheadResult {
   periodHours: number;
   periods: DayAheadPeriod[];
   schedules: ChessStatusProfile[];
+  // Echoes the anchor actually used for period 0 (see DayAheadRequest.PlanStart), ISO 8601.
+  planStart: string;
 }
 
 export interface ConnectionSettings {

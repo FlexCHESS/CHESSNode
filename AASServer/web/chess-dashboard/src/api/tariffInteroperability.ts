@@ -147,8 +147,12 @@ export interface TiTariffPeriod {
 }
 
 // Finds a dynamic electricity import tariff for the given source and returns
-// tomorrow's published rate segments. Picks the first dynamic tariff in the
-// supplier's list - real integrations would let the user choose among several.
+// its published rate segments for a rolling next-24h window starting right
+// now - matching the day-ahead scheduler's own period 0 (see
+// CHESSNetworkController.BuildWindow's PlanStart), rather than always
+// "tomorrow"'s fixed calendar day regardless of when this is called. Picks
+// the first dynamic tariff in the supplier's list - real integrations would
+// let the user choose among several.
 export async function fetchDayAheadTiTariff(source: TiSupplierSource): Promise<TiTariffPeriod[]> {
   const summaries = await fetchTariffsList(source, { fuelType: "E", meteringPointEnergyFlow: "I" });
   const dynamicSummary = summaries.find((s) => s.tariff_type === "dynamic");
@@ -161,32 +165,37 @@ export async function fetchDayAheadTiTariff(source: TiSupplierSource): Promise<T
   const detail = await fetchTariffDetail(source, dynamicSummary.tariff_id);
   const dynamicRates = detail.rates.filter(isDynamicRate);
 
-  const now = new Date();
-  const dayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1));
-  const dayEnd = new Date(dayStart.getTime() + 24 * 60 * 60 * 1000);
+  const windowStart = new Date();
+  const windowEnd = new Date(windowStart.getTime() + 24 * 60 * 60 * 1000);
 
-  const tomorrow = dynamicRates.filter((r) => {
+  const upcoming = dynamicRates.filter((r) => {
     const from = new Date(r.valid_from).getTime();
-    return from >= dayStart.getTime() && from < dayEnd.getTime();
+    return from >= windowStart.getTime() && from < windowEnd.getTime();
   });
-  if (tomorrow.length === 0) {
+  if (upcoming.length === 0) {
     throw new TariffInteroperabilityApiError(
-      `Tomorrow's rates for "${detail.name}" aren't published yet over the TI API.`
+      `No published rates for "${detail.name}" cover the next 24 hours over the TI API yet.`
     );
   }
 
-  return tomorrow
+  return upcoming
     .map((r) => ({ from: r.valid_from, to: r.valid_to, unitRateGbpPerKwh: r.unit_price }))
     .sort((a, b) => a.from.localeCompare(b.from));
 }
 
 // Collapses half-hourly (or other sub-hourly) rate periods into 24 hourly
-// values, matching the Day-ahead tab's one-period-per-hour model.
+// values, matching the Day-ahead tab's one-period-per-hour model. Bins by
+// elapsed time since the first (earliest) period rather than absolute
+// hour-of-day, so index 0 is always "now" regardless of what wall-clock hour
+// the rolling window actually started at.
 export function hourlyTiTariff(periods: TiTariffPeriod[]): number[] {
+  if (periods.length === 0) return new Array(24).fill(0);
+  const windowStartMs = Math.min(...periods.map((p) => new Date(p.from).getTime()));
   const totals = new Array<number>(24).fill(0);
   const counts = new Array<number>(24).fill(0);
   for (const p of periods) {
-    const hour = new Date(p.from).getUTCHours();
+    const elapsedHours = Math.floor((new Date(p.from).getTime() - windowStartMs) / (60 * 60 * 1000));
+    const hour = ((elapsedHours % 24) + 24) % 24;
     totals[hour] += p.unitRateGbpPerKwh;
     counts[hour] += 1;
   }

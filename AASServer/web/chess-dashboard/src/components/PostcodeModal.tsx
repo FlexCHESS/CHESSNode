@@ -41,8 +41,8 @@ export function PostcodeModal({
             autoFocus
           />
           <span className="hint">
-            First part of the postcode only (the "outward code", before the space) - used to fetch tomorrow's
-            regional day-ahead carbon intensity forecast from the National Grid ESO Carbon Intensity API.
+            First part of the postcode only (the "outward code", before the space) - used to fetch the next
+            24h's regional carbon intensity forecast from the National Grid ESO Carbon Intensity API.
           </span>
         </div>
 

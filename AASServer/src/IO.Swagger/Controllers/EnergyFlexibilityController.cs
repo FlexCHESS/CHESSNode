@@ -253,7 +253,7 @@ namespace IO.Swagger.Controllers
             // 2) Shave/replenish, then build and (optionally) dispatch the resulting schedule -
             //    identical to /run/dayahead from this point on.
             var allocation = AllocateDayAhead(body.Demand, body.Tariff, periodHours, limit, dischargeResources, chargeResources, new List<FlexResource>());
-            List<CHESSStatus> schedules = BuildSchedules(dischargeResources.Concat(chargeResources), periodHours, recurrence);
+            List<CHESSStatus> schedules = BuildSchedules(dischargeResources.Concat(chargeResources), periodHours, recurrence, planStart.TimeOfDay.TotalHours);
 
             if (body.Dispatch)
                 DispatchSchedules(schedules, Authorization);
@@ -280,7 +280,8 @@ namespace IO.Swagger.Controllers
                 UnreplenishedEnergy = Math.Max(0, allocation.ToReplenish),
                 PeriodHours = periodHours,
                 Periods = periodsOut,
-                Schedules = schedules.ToArray()
+                Schedules = schedules.ToArray(),
+                PlanStart = planStart
             };
 
             Console.WriteLine("Day-ahead schedule computed from EFDM flexibility - predicted cost " + allocation.TotalCost + " vs baseline " + allocation.BaselineCost);
@@ -444,7 +445,13 @@ namespace IO.Swagger.Controllers
             if (Authorization == null)
                 return StatusCode(401);
 
-            DateTime planStart = EfdmAsUtc(body.PlanStart) ?? DateTime.UtcNow.Date;
+            // Falls back to the DayAheadResult's own echoed PlanStart (see DayAheadResult.PlanStart)
+            // when the caller doesn't explicitly override it here - /run/dayahead's period 0 now
+            // anchors to "now" rather than always midnight, so re-deriving absolute timestamps from
+            // this result's "HH:mm" windows needs to agree with whatever anchor it was actually
+            // built against, not silently default back to midnight and produce the wrong instant.
+            DateTime planStart = EfdmAsUtc(body.PlanStart)
+                ?? (body.Result.PlanStart != default(DateTime) ? body.Result.PlanStart : DateTime.UtcNow.Date);
             return Json(BuildFlexibleLoadMeasuresPackage(body.Result, planStart));
         }
     }

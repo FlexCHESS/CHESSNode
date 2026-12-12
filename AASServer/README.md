@@ -89,8 +89,10 @@ It queries the EMS adapter's `/current` operation once for the day's available f
 capacity (each asset's available Wh and its per-cycle degradation cost). A single physical asset
 can match more than one status template row and so report more than one entry for the same
 direction (e.g. two "Discharge" entries for the same CHESS id) - these are deduped down to one
-dispatchable resource per asset per direction first, keeping whichever matched entry reports the
-largest capacity as that asset's real ceiling. The allocator then greedily:
+dispatchable resource per asset per direction first, keeping whichever matched entry is most
+relevant right now: the window that's currently active, or - if none is - whichever started most
+recently (all times UTC; these daily-recurring windows carry no date of their own, so this is a
+pure hour-of-day comparison). The allocator then greedily:
 
 1. shaves every period where forecast demand exceeds the limit using the cheapest available
    discharge capacity first, and
@@ -101,6 +103,20 @@ A period where any asset discharges can never also have another (or the same) as
 one asset drawing from the grid while another feeds into it in the same period isn't a sensible
 fleet schedule, even if each move would be individually profitable - so discharge (shave, then
 cost-arbitrage) always runs before any charge/replenishment is considered for that period.
+
+Period 0 is anchored to the current time, not always midnight - `PlanStart` (optional, defaults
+to `DateTime.UtcNow`) controls this and is echoed back in the result, so later periods roll
+forward from whatever real-world instant period 0 corresponds to. The generated schedule's
+windows (still a bare "HH:mm" time-of-day, same wire format as always) wrap past "00:00" rather
+than clamping at "23:59" once the horizon crosses midnight - e.g. a window spanning
+"23:30"-"01:30".
+
+If the selected entry's own window is currently part way through (its `[starttime, endtime)` has
+already started but not yet ended, in UTC), only what's left of it from now until its end is
+treated as available - not the full window capacity, most of which the asset may already have
+committed/drawn against since the window began. This is a straight proportional reduction by the
+fraction of the window's duration remaining, and it also wraps correctly for a window that spans
+midnight.
 
 By default, only the *aggregate* total discharged across every asset is guaranteed to be
 recharged - it doesn't matter which asset's charge capacity supplies it, so one asset can end

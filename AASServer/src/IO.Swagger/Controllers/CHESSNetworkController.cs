@@ -1371,10 +1371,19 @@ namespace IO.Swagger.Controllers
 
         // Build a single schedule window covering periods [startPeriod, endPeriod] (inclusive)
         // for the given resource template, carrying the resource's cost/carbon metadata.
-        private IoT.Services.ChessStatus BuildWindow(IoT.Services.ChessStatus template, Int32 startPeriod, Int32 endPeriod, Double wh, Double periodHours, String recurrence)
+        // `anchorHour` is the hour-of-day (0-24) that period 0 corresponds to (see
+        // DayAheadRequest.PlanStart) - periods are no longer assumed to start at midnight, so
+        // start/endtime are computed relative to it and wrapped back into a plain "HH:mm"
+        // time-of-day, same wire format as always; a window can legitimately end up with
+        // starttime > endtime where the period range crosses midnight (e.g. "23:30"-"01:30").
+        private IoT.Services.ChessStatus BuildWindow(IoT.Services.ChessStatus template, Int32 startPeriod, Int32 endPeriod, Double wh, Double periodHours, String recurrence, Double anchorHour)
         {
-            Double startHour = startPeriod * periodHours;
-            Double endHour = Math.Min(24, (endPeriod + 1) * periodHours);
+            Double startHour = Wrap24(anchorHour + startPeriod * periodHours);
+            Double spanHours = (endPeriod + 1 - startPeriod) * periodHours;
+            // A window spanning the full horizon wraps all the way back around to its own start -
+            // represent that the same way the old midnight-anchored code represented "runs to the
+            // end of the day": one minute before it started, rather than a zero-width window.
+            Double endHour = spanHours >= 24 ? Wrap24(startHour - 1.0 / 60.0) : Wrap24(anchorHour + (endPeriod + 1) * periodHours);
             return new IoT.Services.ChessStatus
             {
                 status = template.status,
@@ -1394,13 +1403,30 @@ namespace IO.Swagger.Controllers
             };
         }
 
+        private Double Wrap24(Double hour)
+        {
+            Double wrapped = hour % 24;
+            return wrapped < 0 ? wrapped + 24 : wrapped;
+        }
+
         private String FormatHour(Double hour)
         {
-            if (hour >= 24) return "23:59";
             Int32 hh = (Int32)hour;
             Int32 mm = (Int32)Math.Round((hour - hh) * 60);
             if (mm == 60) { mm = 0; hh += 1; }
+            hh = ((hh % 24) + 24) % 24;
             return hh.ToString("00") + ":" + mm.ToString("00");
+        }
+
+        // Parses a "HH:mm" (or "HH:mm:ss") ChessStatus starttime/endtime into a fractional
+        // hour-of-day (0-24) - these daily-recurring windows carry no date of their own, so this
+        // is always compared against a UTC clock, never local server time.
+        private Double ParseHourOfDay(String hhmm)
+        {
+            if (String.IsNullOrEmpty(hhmm)) return 0;
+            String[] parts = hhmm.Split(':');
+            if (parts.Length < 2 || !Int32.TryParse(parts[0], out Int32 hh) || !Int32.TryParse(parts[1], out Int32 mm)) return 0;
+            return hh + mm / 60.0;
         }
 
         // Shave every period where forecast demand exceeds the limit using the cheapest eligible
@@ -1536,6 +1562,7 @@ namespace IO.Swagger.Controllers
 
                 Double deficitWh = Math.Max(0, demand[t] - limit) * periodHours;
                 Double servedWh = 0;
+
                 foreach (FlexResource r in dischargeResources)
                 {
                     if (deficitWh <= 0) break;
@@ -1728,7 +1755,7 @@ namespace IO.Swagger.Controllers
         // time-overlapping, schedule entries for the same asset. MergeSequentialWindows folds any
         // windows for the same asset and status that are sequential or overlapping in time into a
         // single window, so each asset gets at most one schedule entry.
-        private List<CHESSStatus> BuildSchedules(IEnumerable<FlexResource> resources, Double periodHours, String recurrence)
+        private List<CHESSStatus> BuildSchedules(IEnumerable<FlexResource> resources, Double periodHours, String recurrence, Double anchorHour)
         {
             Dictionary<String, List<IoT.Services.ChessStatus>> windowsByAsset = new Dictionary<String, List<IoT.Services.ChessStatus>>();
             foreach (FlexResource r in resources)
@@ -1746,10 +1773,10 @@ namespace IO.Swagger.Controllers
                 {
                     var a = r.Allocations[i];
                     if (a.Period == runEnd + 1) { runEnd = a.Period; runWh += a.Wh; continue; }
-                    windows.Add(BuildWindow(r.Entry, runStart, runEnd, runWh, periodHours, recurrence));
+                    windows.Add(BuildWindow(r.Entry, runStart, runEnd, runWh, periodHours, recurrence, anchorHour));
                     runStart = a.Period; runEnd = a.Period; runWh = a.Wh;
                 }
-                windows.Add(BuildWindow(r.Entry, runStart, runEnd, runWh, periodHours, recurrence));
+                windows.Add(BuildWindow(r.Entry, runStart, runEnd, runWh, periodHours, recurrence, anchorHour));
             }
 
             List<CHESSStatus> schedules = new List<CHESSStatus>();
@@ -1885,6 +1912,11 @@ namespace IO.Swagger.Controllers
             String objective = (body.Options != null && body.Options.Length > 0 && body.Options[0].objective != null) ? body.Options[0].objective : "mincost";
             String option = (body.Options != null && body.Options.Length > 0 && body.Options[0].option != null) ? body.Options[0].option : "dayahead";
 
+            // Period 0 is anchored to right now (or the caller-supplied PlanStart) rather than
+            // always midnight - see DayAheadRequest.PlanStart and BuildWindow's wraparound.
+            DateTime planStart = body.PlanStart ?? DateTime.UtcNow;
+            Double anchorHour = planStart.TimeOfDay.TotalHours;
+
             // 1) Query the EMS adapter once for the day's available charge and discharge
             //    capacity. This reuses the /current contract already used by /run - the query
             //    is shaped as an OptionIn, whose extra Objective/Option fields the EMS
@@ -1913,12 +1945,29 @@ namespace IO.Swagger.Controllers
             //    would let the scheduler draw up to two capacityMax/powerMax ceilings from one
             //    asset in the same interval, which isn't physically possible. So entries are
             //    deduped down to one FlexResource per asset per direction first, keeping whichever
-            //    matched entry reports the largest capacityMax as that asset's real ceiling.
+            //    matched entry is most relevant right now: the window that's currently active, or
+            //    - if none is - whichever started most recently (all times UTC, compared purely as
+            //    hour-of-day since these daily-recurring windows carry no date of their own).
             HashSet<String> unavailableChessIds = new HashSet<String>(
                 (body.UnavailableChessIds ?? Array.Empty<String>()).Where(id => id != null),
                 StringComparer.OrdinalIgnoreCase);
 
-            Dictionary<(String Direction, String ChessId), IoT.Services.ChessStatus> bestEntryByAssetDirection =
+            Double nowHourUtc = DateTime.UtcNow.TimeOfDay.TotalHours;
+
+            // Lower is "more recent": a currently-active window always beats one that isn't (the
+            // -24 bias guarantees that), and among two windows in the same active/inactive state,
+            // whichever started fewer hours ago (wrapping through midnight, since these are daily
+            // templates) wins.
+            Double Recency(IoT.Services.ChessStatus e)
+            {
+                Double start = ParseHourOfDay(e.starttime);
+                Double end = ParseHourOfDay(e.endtime);
+                Boolean active = end > start ? (nowHourUtc >= start && nowHourUtc < end) : (nowHourUtc >= start || nowHourUtc < end);
+                Double hoursSinceStart = (nowHourUtc - start + 24) % 24;
+                return active ? hoursSinceStart - 24 : hoursSinceStart;
+            }
+
+            Dictionary<(String Direction, String ChessId), IoT.Services.ChessStatus> latestEntryByAssetDirection =
                 new Dictionary<(String, String), IoT.Services.ChessStatus>();
 
             foreach (CHESSStatus chess in css)
@@ -1931,9 +1980,11 @@ namespace IO.Swagger.Controllers
                     String direction = statusLower.Contains("curtail") ? "curtail"
                         : statusLower.Contains("discharge") ? "discharge" : "charge";
                     var key = (direction, chess.id);
-                    if (!bestEntryByAssetDirection.TryGetValue(key, out IoT.Services.ChessStatus existing)
-                        || entry.capacityMax > existing.capacityMax)
-                        bestEntryByAssetDirection[key] = entry;
+                    // "previousEntryFound" is whatever's already on record for this asset+direction
+                    // - entry replaces it only if entry is the more recent/relevant of the two.
+                    if (!latestEntryByAssetDirection.TryGetValue(key, out IoT.Services.ChessStatus previousEntryFound)
+                        || Recency(entry) < Recency(previousEntryFound))
+                        latestEntryByAssetDirection[key] = entry;
                 }
             }
 
@@ -1945,16 +1996,36 @@ namespace IO.Swagger.Controllers
             // brought in as a last resort, after shave+replenish, for whatever's still unserved.
             List<FlexResource> curtailResources = new List<FlexResource>();
 
-            foreach (var kv in bestEntryByAssetDirection)
+            foreach (var kv in latestEntryByAssetDirection)
             {
                 String direction = kv.Key.Direction;
                 IoT.Services.ChessStatus entry = kv.Value;
+
+                // If this window is currently part way through (its own [starttime, endtime] has
+                // already started but not yet ended, in UTC), only what's left of it from now
+                // until its end is actually still available - not the full window capacity, most
+                // of which this asset may already have committed/drawn against since the window
+                // began.
+                Double nominalWh = Double.Parse(entry.capacity);
+                Double startHour = ParseHourOfDay(entry.starttime);
+                Double endHour = ParseHourOfDay(entry.endtime);
+                Boolean wraps = endHour <= startHour;
+                Boolean active = wraps ? (nowHourUtc >= startHour || nowHourUtc < endHour) : (nowHourUtc >= startHour && nowHourUtc < endHour);
+                Double availableWh = nominalWh;
+                if (active)
+                {
+                    Double spanHours = wraps ? (24 - startHour + endHour) : (endHour - startHour);
+                    Double elapsedHours = nowHourUtc >= startHour ? nowHourUtc - startHour : (24 - startHour) + nowHourUtc;
+                    Double remainingFraction = spanHours > 0 ? Math.Max(0, (spanHours - elapsedHours) / spanHours) : 1;
+                    availableWh = nominalWh * remainingFraction;
+                }
+
                 FlexResource r = new FlexResource
                 {
                     ChessId = kv.Key.ChessId,
                     Entry = entry,
-                    Capacity = entry.capacityMax,
-                    Remaining = entry.capacityMax,
+                    Capacity = availableWh,
+                    Remaining = availableWh,
                     CostPerWh = CostPerWh(entry),
                     PowerMax = entry.powerMax,
                     IsDischarge = direction == "discharge"
@@ -1985,7 +2056,7 @@ namespace IO.Swagger.Controllers
             // never actually calling on the rest of the fleet. Running once, at the real limit,
             // guarantees every available resource is actually considered.
             var allocation = AllocateDayAhead(body.Demand, body.Tariff, periodHours, limit, dischargeResources, chargeResources, curtailResources, body.BalanceAssets);
-  
+
             while (true)
             {
                 
@@ -2026,7 +2097,7 @@ namespace IO.Swagger.Controllers
   
             // 4) Build the concrete per-CHESS schedule from the allocations above, merging
             //    consecutive periods allocated to the same resource into a single window.
-            List<CHESSStatus> schedules = BuildSchedules(dischargeResources.Concat(chargeResources).Concat(curtailResources), periodHours, recurrence);
+            List<CHESSStatus> schedules = BuildSchedules(dischargeResources.Concat(chargeResources).Concat(curtailResources), periodHours, recurrence, anchorHour);
 
             // 5) Dispatch the resulting schedule to each CHESS via the EMS adapter.
             if (body.Dispatch)
@@ -2056,7 +2127,8 @@ namespace IO.Swagger.Controllers
                 UnreplenishedEnergy = Math.Max(0, allocation.ToReplenish),
                 PeriodHours = periodHours,
                 Periods = periodsOut,
-                Schedules = schedules.ToArray()
+                Schedules = schedules.ToArray(),
+                PlanStart = planStart
             };
 
             Console.WriteLine("Day-ahead schedule computed - predicted cost " + allocation.TotalCost + " vs baseline " + allocation.BaselineCost + " limit " + limit);

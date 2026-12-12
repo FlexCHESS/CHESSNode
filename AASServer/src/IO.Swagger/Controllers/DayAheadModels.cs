@@ -47,6 +47,14 @@ namespace IO.Swagger.Controllers
         // If true (default), POST the resulting schedule to each affected CHESS via the EMS
         // adapter's /status/{id} operation. If false, only the computed plan is returned.
         public Boolean Dispatch { get; set; } = true;
+
+        // The real-world instant period 0 corresponds to - defaults to now (UTC) if not
+        // supplied, so by default the schedule starts from the current time rather than always
+        // midnight of the current day. Later periods roll forward from this anchor and, once the
+        // horizon crosses midnight, the generated windows' starttime/endtime (still a bare
+        // "HH:mm" time-of-day, same wire format as always) wrap past "00:00" rather than clamping
+        // at "23:59" - e.g. a window spanning 23:30-01:30.
+        public DateTime? PlanStart { get; set; }
     }
 
     public class DayAheadPeriod
@@ -74,5 +82,10 @@ namespace IO.Swagger.Controllers
         public Double PeriodHours { get; set; }
         public DayAheadPeriod[] Periods { get; set; }
         public CHESSStatus[] Schedules { get; set; }
+
+        // Echoes the anchor actually used for period 0 (see DayAheadRequest.PlanStart) - lets a
+        // caller confirm which real-world instant period 0 corresponds to without its own clock
+        // needing to agree with the server's.
+        public DateTime PlanStart { get; set; }
     }
 }

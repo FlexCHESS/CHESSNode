@@ -491,27 +491,40 @@ function runAllocationPass(
   return { gridImport, unserved, totalCost, baselineCost, toReplenish };
 }
 
+function wrap24(hour: number): number {
+  const wrapped = hour % 24;
+  return wrapped < 0 ? wrapped + 24 : wrapped;
+}
+
 function formatHourString(hour: number): string {
-  if (hour >= 24) return "23:59";
   let hh = Math.floor(hour);
   let mm = Math.round((hour - hh) * 60);
   if (mm === 60) {
     mm = 0;
     hh += 1;
   }
+  hh = ((hh % 24) + 24) % 24;
   return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
 }
 
+// `anchorHour` is the hour-of-day (0-24) period 0 corresponds to (see simulateDayAhead's
+// planStart) - mirrors CHESSNetworkController.BuildWindow. A window can legitimately end up with
+// starttime > endtime where the period range crosses midnight (e.g. "23:30"-"01:30").
 function buildWindow(
   template: ChessStatusWindow,
   startPeriod: number,
   endPeriod: number,
   wh: number,
   periodHours: number,
-  recurrence: string
+  recurrence: string,
+  anchorHour: number
 ): ChessStatusWindow {
-  const startHour = startPeriod * periodHours;
-  const endHour = Math.min(24, (endPeriod + 1) * periodHours);
+  const startHour = wrap24(anchorHour + startPeriod * periodHours);
+  const spanHours = (endPeriod + 1 - startPeriod) * periodHours;
+  // A window spanning the full horizon wraps all the way back around to its own start - represent
+  // that as one minute before it started, rather than a zero-width window (same convention as the
+  // old midnight-anchored "runs to 23:59").
+  const endHour = spanHours >= 24 ? wrap24(startHour - 1 / 60) : wrap24(anchorHour + (endPeriod + 1) * periodHours);
   return {
     status: template.status,
     service: template.service,
@@ -539,7 +552,12 @@ function buildWindow(
 // surfaces as several separate, sometimes time-overlapping, schedule entries for the same asset.
 // mergeSequentialWindows folds any windows for the same asset and status that are sequential or
 // overlapping in time into a single window. Mirrors CHESSNetworkController.BuildSchedules.
-function buildDemoSchedules(resources: DemoFlexResource[], periodHours: number, recurrence: string): ChessStatusProfile[] {
+function buildDemoSchedules(
+  resources: DemoFlexResource[],
+  periodHours: number,
+  recurrence: string,
+  anchorHour: number
+): ChessStatusProfile[] {
   const windowsByAsset = new Map<string, ChessStatusWindow[]>();
   for (const r of resources) {
     if (r.used <= 0) continue;
@@ -557,12 +575,12 @@ function buildDemoSchedules(resources: DemoFlexResource[], periodHours: number, 
         runWh += a.wh;
         continue;
       }
-      windows.push(buildWindow(r.entry, runStart, runEnd, runWh, periodHours, recurrence));
+      windows.push(buildWindow(r.entry, runStart, runEnd, runWh, periodHours, recurrence, anchorHour));
       runStart = a.period;
       runEnd = a.period;
       runWh = a.wh;
     }
-    windows.push(buildWindow(r.entry, runStart, runEnd, runWh, periodHours, recurrence));
+    windows.push(buildWindow(r.entry, runStart, runEnd, runWh, periodHours, recurrence, anchorHour));
   }
 
   const schedules: ChessStatusProfile[] = [];
@@ -579,13 +597,18 @@ function simulateDayAhead(request: DayAheadRequest): DayAheadResult {
   const recurrence = request.Recurrence || "daily";
   const objective = request.Options?.[0]?.objective || "mincost";
 
+  // Period 0 is anchored to right now (or the caller-supplied PlanStart) rather than always
+  // midnight - mirrors CHESSNetworkController.runDayAheadPost.
+  const planStart = request.PlanStart ? new Date(request.PlanStart) : new Date();
+  const anchorHour = planStart.getUTCHours() + planStart.getUTCMinutes() / 60 + planStart.getUTCSeconds() / 3600;
+
   const unavailable = new Set((request.UnavailableChessIds ?? []).map((id) => id.toLowerCase()));
   const availableProfiles = unavailable.size
     ? demoStatusProfiles.filter((p) => !unavailable.has(p.id.toLowerCase()))
     : demoStatusProfiles;
   const { discharge, charge, curtail } = buildDemoResources(availableProfiles);
   const alloc = allocateDayAhead(request.Demand, request.Tariff, periodHours, limit, discharge, charge, curtail, request.BalanceAssets);
-  const schedules = buildDemoSchedules([...discharge, ...charge, ...curtail], periodHours, recurrence);
+  const schedules = buildDemoSchedules([...discharge, ...charge, ...curtail], periodHours, recurrence, anchorHour);
 
   if (request.Dispatch) {
     const merged = mergeSchedulesByAsset(schedules);
@@ -613,6 +636,7 @@ function simulateDayAhead(request: DayAheadRequest): DayAheadResult {
     periodHours,
     periods: periodsOut,
     schedules,
+    planStart: planStart.toISOString(),
   };
 }
 

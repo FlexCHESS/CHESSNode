@@ -9,6 +9,18 @@ export function toMinutes(hhmm: string): number {
   return (h % 24) * 60 + (m || 0);
 }
 
+// Re-anchors an hourly, midnight-indexed 24h array (demand[0] = 00:00 UTC) so that index 0
+// becomes the current UTC hour instead - matching the day-ahead scheduler's own period 0, which
+// is now anchored to "now" rather than midnight (see CHESSNetworkController.BuildWindow's
+// PlanStart). Wraps the remaining (now-passed) hours of today onto the end, same as the backend
+// does for its own output windows. A no-op for anything that isn't exactly a 24-entry array (e.g.
+// a flat tariff curve, which is anchor-invariant anyway).
+export function rotateToCurrentHour<T>(hourly: T[]): T[] {
+  if (hourly.length !== 24) return hourly;
+  const nowHour = new Date().getUTCHours();
+  return [...hourly.slice(nowHour), ...hourly.slice(0, nowHour)];
+}
+
 export function formatWh(wh: number): string {
   if (Math.abs(wh) >= 1000) return `${(wh / 1000).toFixed(wh % 1000 === 0 ? 0 : 1)} kWh`;
   return `${wh.toFixed(0)} Wh`;

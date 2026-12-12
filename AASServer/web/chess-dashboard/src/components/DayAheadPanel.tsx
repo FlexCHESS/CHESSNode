@@ -29,7 +29,7 @@ import { fetchRegionElectricityTariff, flatTariffCurve, regionLabel } from "../a
 import { fetchDayAheadTiTariff, hourlyTiTariff, type TiSupplierSource } from "../api/tariffInteroperability";
 import { aggregateOptimiserResults } from "../lib/kpi";
 import { mergeSchedulesByAsset } from "../lib/schedule";
-import { formatCarbon, formatMoney, formatW } from "../lib/time";
+import { formatCarbon, formatMoney, formatW, rotateToCurrentHour } from "../lib/time";
 import { DAY_AHEAD_PRESETS, DEFAULT_MAX_POWER_W, sumDayAheadDemand } from "../lib/dayAheadPresets";
 import { FlexibilityTimeline } from "./FlexibilityTimeline";
 import { KpiBreakdownChart } from "./KpiBreakdownChart";
@@ -180,7 +180,9 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
   // of the fetched profiles supply a forecast yet.
   const fleetDemand = useMemo(() => sumDayAheadDemand(statusProfiles), [statusProfiles]);
   const usingFleetDemand = fleetDemand !== null;
-  const demand = fleetDemand ?? preset.demand;
+  // Both sources are midnight-indexed (hour 0 = 00:00 UTC) - re-anchor to the current hour so
+  // period 0 lines up with the scheduler's own period 0 (see rotateToCurrentHour).
+  const demand = useMemo(() => rotateToCurrentHour(fleetDemand ?? preset.demand), [fleetDemand, preset.demand]);
 
   // "Minimise cost" fetches either the static Ofgem price cap unit rate (currency/kWh, flat across
   // all periods) for the chosen GB region, or a Tariff Interoperability API preview (mocked - see
@@ -295,16 +297,42 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
     setSettings({ ...settings, region });
   }
 
+  // Period 0 is no longer always midnight (see DayAheadRequest.PlanStart) - chart hour labels
+  // need to be computed relative to whatever anchor the schedule actually ran (or will run)
+  // against, not the raw period index, or they'd show "00:00, 01:00, ..." for a plan that
+  // actually starts now.
+  function periodHourLabel(anchorHour: number, period: number, hoursPerPeriod: number): string {
+    const total = anchorHour + period * hoursPerPeriod;
+    let hh = Math.floor(total) % 24;
+    if (hh < 0) hh += 24;
+    const mm = Math.round((total - Math.floor(total)) * 60);
+    return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+  }
+
+  // The pre-run preview has no result yet, so it anchors to "now" - the same default the backend
+  // applies when a request omits PlanStart. Computed once (not on every render tick) since it's
+  // only a chart label, not a live clock.
+  const previewAnchorHour = useMemo(() => {
+    const now = new Date();
+    return now.getUTCHours() + now.getUTCMinutes() / 60 + now.getUTCSeconds() / 3600;
+  }, []);
+
+  const resultAnchorHour = useMemo(() => {
+    if (!result) return 0;
+    const planStart = new Date(result.planStart);
+    return planStart.getUTCHours() + planStart.getUTCMinutes() / 60 + planStart.getUTCSeconds() / 3600;
+  }, [result]);
+
   const showOverprovisionedDemand = isRiskMode && overprovisionFactor !== 1;
   const forecastRows = useMemo(
     () =>
       demand.map((d, h) => ({
-        hour: `${String(h).padStart(2, "0")}:00`,
+        hour: periodHourLabel(previewAnchorHour, h, 1),
         Demand: d,
         ...(showOverprovisionedDemand ? { "Overprovisioned demand": effectiveDemand[h] } : {}),
         ...(isRiskMode ? {} : { [seriesName]: activeSeries ? activeSeries[h] : undefined }),
       })),
-    [demand, effectiveDemand, showOverprovisionedDemand, activeSeries, seriesName, isRiskMode]
+    [demand, effectiveDemand, showOverprovisionedDemand, activeSeries, seriesName, isRiskMode, previewAnchorHour]
   );
 
   const lookup = (id: string) => {
@@ -327,6 +355,18 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
     if (hhmm === "23:59") return 24;
     const [h, m] = hhmm.split(":").map(Number);
     return h + m / 60;
+  }
+
+  // Recovers a window's hour-of-day as elapsed hours since the schedule's own anchor (see
+  // DayAheadRequest.PlanStart) rather than since midnight - needed because a window's
+  // starttime/endtime is now anchored to whatever real-world instant period 0 corresponds to, not
+  // always "00:00". Doesn't handle a window spanning the entire horizon when anchorHour isn't ~0
+  // (see CHESSNetworkController.BuildWindow's "one minute before its own start" convention) - that
+  // edge case still falls back to treating it as a short, near-zero-length window.
+  function hoursSinceAnchor(hhmm: string, anchorHour: number): number {
+    if (hhmm === "23:59") return 24;
+    const raw = parseHoursString(hhmm);
+    return (raw - anchorHour + 24) % 24;
   }
 
   // Recomputes the impact of excluding one or more assets' flexibility from an already-computed
@@ -354,8 +394,8 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
     for (const schedule of result.schedules) {
       if (!excludedAssetIds.has(schedule.id)) continue;
       for (const w of schedule.status) {
-        const startPeriod = Math.round(parseHoursString(w.starttime) / periodHours);
-        const endPeriodExclusive = Math.round(parseHoursString(w.endtime) / periodHours);
+        const startPeriod = Math.round(hoursSinceAnchor(w.starttime, resultAnchorHour) / periodHours);
+        const endPeriodExclusive = Math.round(hoursSinceAnchor(w.endtime, resultAnchorHour) / periodHours);
         const count = Math.max(1, endPeriodExclusive - startPeriod);
         const wh = Number(w.capacity) || 0;
         const perPeriodWh = wh / count;
@@ -379,7 +419,7 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
     });
 
     return { periods: periods_, unservedEnergy };
-  }, [result, excludedAssetIds, resultDemand]);
+  }, [result, excludedAssetIds, resultDemand, resultAnchorHour]);
 
   // "Minimise risk"'s own measure: how much of the deliberately-added overprovision margin still
   // went unserved - not currency or carbon. `p.demand` is the inflated curve the schedule actually
@@ -416,14 +456,14 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
     () =>
       result
         ? result.periods.map((p, i) => ({
-            hour: `${String(p.period).padStart(2, "0")}:00`,
+            hour: periodHourLabel(resultAnchorHour, p.period, result.periodHours || 1),
             Demand: resultDemand?.[p.period] ?? p.demand,
             "Grid import": p.gridImport,
             ...(exclusionImpact ? { "Grid import (selected unavailable)": exclusionImpact.periods[i].gridImport } : {}),
             [costSeriesName]: isRiskMode ? riskPeriods?.perPeriod[i] ?? 0 : p.cost,
           }))
         : [],
-    [result, costSeriesName, exclusionImpact, resultDemand, isRiskMode, riskPeriods]
+    [result, costSeriesName, exclusionImpact, resultDemand, isRiskMode, riskPeriods, resultAnchorHour]
   );
 
   function buildDayAheadRequest(unavailableChessIds?: string[]): DayAheadRequest {
@@ -643,11 +683,11 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
                 </div>
                 <span className={"hint" + (tiError ? " status-line error" : "")} style={{ display: "block", marginTop: 4 }}>
                   {tiBusy
-                    ? "Fetching tomorrow's rates from the mocked TI supplier endpoint…"
+                    ? "Fetching the next 24h of rates from the mocked TI supplier endpoint…"
                     : tiError
                     ? tiError
                     : tiTariff
-                    ? "Loaded tomorrow's mocked TI dynamic tariff (no real supplier endpoint is live yet)."
+                    ? "Loaded the mocked TI dynamic tariff for the next 24h (no real supplier endpoint is live yet)."
                     : "Click \"Refresh tariff\" to load the mocked TI preview."}
                 </span>
               </>
@@ -690,12 +730,12 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
             </div>
             <span className={"hint" + (carbonError ? " status-line error" : "")} style={{ display: "block", marginTop: 4 }}>
               {carbonBusy
-                ? "Fetching tomorrow's regional carbon intensity forecast…"
+                ? "Fetching the next 24h of regional carbon intensity forecast…"
                 : carbonError
                 ? carbonError
                 : carbonForecast
-                ? `Loaded the National Grid ESO day-ahead carbon intensity forecast for ${settings.postcode}.`
-                : "Set a UK postcode area to fetch tomorrow's day-ahead carbon intensity forecast."}
+                ? `Loaded the National Grid ESO carbon intensity forecast for the next 24h for ${settings.postcode}.`
+                : "Set a UK postcode area to fetch the next 24h's carbon intensity forecast."}
             </span>
           </div>
         )}
