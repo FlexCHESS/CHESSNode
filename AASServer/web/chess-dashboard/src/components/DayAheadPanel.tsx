@@ -189,9 +189,17 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
   const isCostMode = objective === "cost";
   const isTiCost = isCostMode && costSource === "ti";
   const isRiskMode = objective === "risk";
-  const activeSeries = isCostMode ? (costSource === "ti" ? tiTariff : costTariff) : carbonForecast;
+  const isCarbonMode = objective === "carbon";
+  // "Minimise risk" doesn't optimise against cost or carbon at all - the shave phase that covers
+  // demand above the limit runs unconditionally regardless of tariff, so a flat/neutral series is
+  // enough to drive the backend allocation. The risk measure actually shown (unserved demand
+  // relative to the overprovision buffer - see riskPeriods below) is computed client-side from the
+  // result instead, not sourced from any forecast.
+  const neutralTariff = useMemo(() => demand.map(() => 0), [demand]);
+  const activeSeries = isCostMode ? (costSource === "ti" ? tiTariff : costTariff) : isRiskMode ? neutralTariff : carbonForecast;
   const seriesName = isCostMode ? "Tariff" : "Carbon intensity";
-  const formatSeriesValue = (value: number) => (isCostMode ? formatMoney(value, "GBP") : formatCarbon(value));
+  const formatSeriesValue = (value: number) =>
+    isCostMode ? formatMoney(value, "GBP") : isRiskMode ? `${(value * 100).toFixed(0)}%` : formatCarbon(value);
 
   // The overprovision factor only applies when minimising risk - every other objective schedules
   // against the raw demand forecast unchanged.
@@ -266,8 +274,8 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
   // Re-fetch whenever the saved postcode/region changes (including on first mount, if one was
   // already saved from a previous session).
   useEffect(() => {
-    if (settings.postcode) loadCarbonForecast(settings.postcode);
-  }, [settings.postcode]);
+    if (settings.postcode && isCarbonMode) loadCarbonForecast(settings.postcode);
+  }, [settings.postcode, isCarbonMode]);
 
   useEffect(() => {
     if (settings.region) loadCostTariff(settings.region);
@@ -294,9 +302,9 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
         hour: `${String(h).padStart(2, "0")}:00`,
         Demand: d,
         ...(showOverprovisionedDemand ? { "Overprovisioned demand": effectiveDemand[h] } : {}),
-        [seriesName]: activeSeries ? activeSeries[h] : undefined,
+        ...(isRiskMode ? {} : { [seriesName]: activeSeries ? activeSeries[h] : undefined }),
       })),
-    [demand, effectiveDemand, showOverprovisionedDemand, activeSeries, seriesName]
+    [demand, effectiveDemand, showOverprovisionedDemand, activeSeries, seriesName, isRiskMode]
   );
 
   const lookup = (id: string) => {
@@ -309,7 +317,7 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
     [result, capabilities]
   );
 
-  const costSeriesName = isCostMode ? "Cost" : "Carbon";
+  const costSeriesName = isCostMode ? "Cost" : isRiskMode ? "Risk" : "Carbon";
 
   // "23:59" is how FormatHour/formatHourString render an end-of-day boundary that would
   // otherwise be "24:00" (see CHESSNetworkController.FormatHour and client.ts's
@@ -358,7 +366,6 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
       }
     }
 
-    let predictedCost = 0;
     let unservedEnergy = 0;
     const periods_ = result.periods.map((p) => {
       const scheduledDemandWh = p.demand * periodHours; // what the schedule actually ran against (may be inflated)
@@ -367,14 +374,39 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
       const gridImportWh = Math.max(0, realDemandWh - (netFlexWh - deltaWh[p.period]));
       const gridImportW = gridImportWh / periodHours;
       const unservedW = Math.max(0, gridImportW - result.limit);
-      const cost = (p.tariff / 1000) * gridImportWh;
-      predictedCost += cost;
       unservedEnergy += unservedW * periodHours;
-      return { ...p, gridImport: gridImportW, unserved: unservedW, cost };
+      return { ...p, gridImport: gridImportW, unserved: unservedW };
     });
 
-    return { periods: periods_, predictedCost, unservedEnergy };
+    return { periods: periods_, unservedEnergy };
   }, [result, excludedAssetIds, resultDemand]);
+
+  // "Minimise risk"'s own measure: how much of the deliberately-added overprovision margin still
+  // went unserved - not currency or carbon. `p.demand` is the inflated curve the schedule actually
+  // ran against (see buildDayAheadRequest), so per-period buffer = p.demand - the real forecast
+  // (resultDemand, same snapshot periodRows below reads from). Aggregate predicted/baseline risk
+  // sum unserved and buffer across the whole day first, then divide once, rather than averaging
+  // per-period ratios - that avoids periods with zero buffer (overprovisionFactor was 1, or the
+  // period's own demand needed no margin) blowing up or skewing the average.
+  const riskPeriods = useMemo(() => {
+    if (!result || !isRiskMode) return null;
+    const periodHours = result.periodHours || 1;
+    let totalBufferWh = 0;
+    let baselineUnservedWh = 0;
+    const perPeriod = result.periods.map((p) => {
+      const realDemand = resultDemand?.[p.period] ?? p.demand;
+      const bufferWh = Math.max(0, p.demand - realDemand) * periodHours;
+      totalBufferWh += bufferWh;
+      baselineUnservedWh += Math.max(0, p.demand - result.limit) * periodHours;
+      return bufferWh > 0 ? (p.unserved * periodHours) / bufferWh : 0;
+    });
+    return {
+      perPeriod,
+      totalBufferWh,
+      predictedRisk: totalBufferWh > 0 ? result.unservedEnergy / totalBufferWh : 0,
+      baselineRisk: totalBufferWh > 0 ? baselineUnservedWh / totalBufferWh : 0,
+    };
+  }, [result, resultDemand, isRiskMode]);
 
   // `p.demand` echoes back whatever was actually sent as the request's Demand - under "Minimise
   // risk" with an overprovision factor applied, that's the inflated curve, not what will actually
@@ -388,10 +420,10 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
             Demand: resultDemand?.[p.period] ?? p.demand,
             "Grid import": p.gridImport,
             ...(exclusionImpact ? { "Grid import (selected unavailable)": exclusionImpact.periods[i].gridImport } : {}),
-            [costSeriesName]: p.cost,
+            [costSeriesName]: isRiskMode ? riskPeriods?.perPeriod[i] ?? 0 : p.cost,
           }))
         : [],
-    [result, costSeriesName, exclusionImpact, resultDemand]
+    [result, costSeriesName, exclusionImpact, resultDemand, isRiskMode, riskPeriods]
   );
 
   function buildDayAheadRequest(unavailableChessIds?: string[]): DayAheadRequest {
@@ -621,6 +653,28 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
               </>
             )}
           </div>
+        ) : isRiskMode ? (
+          <div className="field" style={{ marginTop: 18 }}>
+            <label htmlFor="overprovision-factor">Overprovision factor (demand safety margin)</label>
+            <input
+              id="overprovision-factor"
+              type="range"
+              min={1}
+              max={4}
+              step={0.05}
+              value={overprovisionFactor}
+              onChange={(e) => setOverprovisionFactor(Number(e.target.value))}
+            />
+            <span className="hint">
+              {`${(overprovisionFactor * 100).toFixed(0)}% of forecast demand`}
+              {overprovisionFactor !== 1 && " - scheduling against the inflated curve below to hedge against the forecast itself being wrong."}
+            </span>
+            <span className="hint" style={{ display: "block", marginTop: 8 }}>
+              "Minimise risk" doesn't optimise against cost or carbon - the risk measure shown on the
+              graphs below is unserved demand as a fraction of this overprovision buffer (the extra
+              demand the margin above adds), i.e. how much of the safety margin still wasn't enough.
+            </span>
+          </div>
         ) : (
           <div className="field" style={{ marginTop: 18 }}>
             <label>Carbon forecast postcode</label>
@@ -643,27 +697,6 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
                 ? `Loaded the National Grid ESO day-ahead carbon intensity forecast for ${settings.postcode}.`
                 : "Set a UK postcode area to fetch tomorrow's day-ahead carbon intensity forecast."}
             </span>
-
-            {isRiskMode && (
-              <>
-                <div className="field" style={{ marginTop: 16 }}>
-                  <label htmlFor="overprovision-factor">Overprovision factor (demand safety margin)</label>
-                  <input
-                    id="overprovision-factor"
-                    type="range"
-                    min={1}
-                    max={4}
-                    step={0.05}
-                    value={overprovisionFactor}
-                    onChange={(e) => setOverprovisionFactor(Number(e.target.value))}
-                  />
-                  <span className="hint">
-                    {`${(overprovisionFactor * 100).toFixed(0)}% of forecast demand`}
-                    {overprovisionFactor !== 1 && " - scheduling against the inflated curve below to hedge against the forecast itself being wrong."}
-                  </span>
-                </div>
-              </>
-            )}
           </div>
         )}
 
@@ -675,15 +708,17 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
             <CartesianGrid stroke="var(--gridline)" vertical={false} />
             <XAxis dataKey="hour" interval={3} tick={{ fill: "var(--text-muted)", fontSize: 11 }} axisLine={{ stroke: "var(--baseline)" }} tickLine={false} />
             <YAxis yAxisId="power" tick={{ fill: "var(--text-muted)", fontSize: 11 }} axisLine={false} tickLine={false} tickFormatter={(v: number) => formatW(v)} width={56} />
-            <YAxis
-              yAxisId="series"
-              orientation="right"
-              tick={{ fill: "var(--text-muted)", fontSize: 11 }}
-              axisLine={false}
-              tickLine={false}
-              tickFormatter={(v: number) => (isCostMode ? `${(v * 100).toFixed(0)}p` : v.toFixed(0))}
-              width={44}
-            />
+            {!isRiskMode && (
+              <YAxis
+                yAxisId="series"
+                orientation="right"
+                tick={{ fill: "var(--text-muted)", fontSize: 11 }}
+                axisLine={false}
+                tickLine={false}
+                tickFormatter={(v: number) => (isCostMode ? `${(v * 100).toFixed(0)}p` : v.toFixed(0))}
+                width={44}
+              />
+            )}
             <ReferenceLine yAxisId="power" y={maxPower} stroke="var(--status-critical)" strokeDasharray="4 4" label={{ value: "Limit", position: "right", fill: "var(--status-critical)", fontSize: 11 }} />
             <Tooltip
               contentStyle={{ background: "var(--surface-2)", border: "1px solid var(--border)", borderRadius: 8, fontSize: 12.5 }}
@@ -705,7 +740,9 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
                 dot={false}
               />
             )}
-            <Line yAxisId="series" type="monotone" dataKey={seriesName} stroke="var(--series-2)" strokeWidth={2} dot={false} connectNulls />
+            {!isRiskMode && (
+              <Line yAxisId="series" type="monotone" dataKey={seriesName} stroke="var(--series-2)" strokeWidth={2} dot={false} connectNulls />
+            )}
           </ComposedChart>
         </ResponsiveContainer>
 
@@ -762,16 +799,22 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
                   cost/unserved-energy are recomputed from the same formulas the schedule itself uses.
                 </span>
               </div>
-              {exclusionImpact && (
+              {exclusionImpact && riskPeriods && (
                 <div className="stat-grid" style={{ marginTop: 12 }}>
                   <div className="stat-tile">
-                    <span className="label">{isCostMode ? "Cost" : "Carbon"} if selected unavailable</span>
-                    <span className="value">{formatSeriesValue(exclusionImpact.predictedCost)}</span>
+                    <span className="label">Risk if selected unavailable</span>
+                    <span className="value">
+                      {formatSeriesValue(riskPeriods.totalBufferWh > 0 ? exclusionImpact.unservedEnergy / riskPeriods.totalBufferWh : 0)}
+                    </span>
                   </div>
                   <div className="stat-tile">
                     <span className="label">Change vs computed result</span>
-                    <span className="value" style={{ color: exclusionImpact.predictedCost > result.predictedCost ? "var(--status-critical)" : undefined }}>
-                      {formatSeriesValue(exclusionImpact.predictedCost - result.predictedCost)}
+                    <span className="value" style={{ color: exclusionImpact.unservedEnergy > result.unservedEnergy ? "var(--status-critical)" : undefined }}>
+                      {formatSeriesValue(
+                        riskPeriods.totalBufferWh > 0
+                          ? (exclusionImpact.unservedEnergy - result.unservedEnergy) / riskPeriods.totalBufferWh
+                          : 0
+                      )}
                     </span>
                   </div>
                   <div className="stat-tile">
@@ -804,17 +847,19 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
 
           <div className="stat-grid">
             <div className="stat-tile">
-              <span className="label">{isCostMode ? "Cost predicted" : "Carbon predicted"}</span>
-              <span className="value">{formatSeriesValue(result.predictedCost)}</span>
+              <span className="label">{isCostMode ? "Cost predicted" : isRiskMode ? "Risk predicted" : "Carbon predicted"}</span>
+              <span className="value">{formatSeriesValue(isRiskMode ? riskPeriods?.predictedRisk ?? 0 : result.predictedCost)}</span>
             </div>
             <div className="stat-tile">
-              <span className="label">{isCostMode ? "Cost baseline" : "Carbon baseline"} (no flexibility)</span>
-              <span className="value">{formatSeriesValue(result.baselineCost)}</span>
+              <span className="label">{isCostMode ? "Cost baseline" : isRiskMode ? "Risk baseline" : "Carbon baseline"} (no flexibility)</span>
+              <span className="value">{formatSeriesValue(isRiskMode ? riskPeriods?.baselineRisk ?? 0 : result.baselineCost)}</span>
             </div>
             <div className="stat-tile">
-              <span className="label">Predicted {isCostMode ? "cost" : "carbon"} savings</span>
+              <span className="label">Predicted {isCostMode ? "cost" : isRiskMode ? "risk" : "carbon"} savings</span>
               <span className="value good">
-                {formatSeriesValue(savings)} ({savingsPct.toFixed(0)}%)
+                {isRiskMode
+                  ? formatSeriesValue((riskPeriods?.baselineRisk ?? 0) - (riskPeriods?.predictedRisk ?? 0))
+                  : `${formatSeriesValue(savings)} (${savingsPct.toFixed(0)}%)`}
               </span>
             </div>
             <div className="stat-tile">
@@ -855,7 +900,7 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
           </div>
 
           <div className="card">
-            <div className="section-title">{isCostMode ? "Cost" : "Carbon"} predicted per hour</div>
+            <div className="section-title">{isCostMode ? "Cost" : isRiskMode ? "Risk" : "Carbon"} predicted per hour</div>
             <ResponsiveContainer width="100%" height={200}>
               <BarChart data={periodRows} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
                 <CartesianGrid stroke="var(--gridline)" vertical={false} />

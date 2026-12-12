@@ -47,6 +47,21 @@ export interface ChessCapability {
   assetType?: string; // not on the wire model; inferred client-side for iconography
 }
 
+// One row of the Network & capabilities tab's per-submodel drill-down - normalised client-side
+// (see api/client.ts normalizeSubmodelElement) from the AAS "ValueOnly" representation that
+// GET {baseUrl}/aas/3.0/aas/submodels/{chessId}{submodel}/submodel-elements/$value actually
+// returns. That representation has no idShort/displayName/semanticId - just each submodel
+// element twin's own id plus its IEC61360 value/unit/data-type metadata.
+export interface SubmodelElementRow {
+  id?: string;
+  value?: string;
+  unit?: string;
+  dataType?: string;
+  symbol?: string;
+  levelType?: string;
+  valueFormat?: string;
+}
+
 // Per-asset flexibility status profile. Mirrors CHESSNetworkController.CHESSStatus.
 export interface ChessStatusProfile {
   identifier: string;
@@ -110,9 +125,11 @@ export interface DayAheadRequest {
   Demand: number[]; // forecast net demand before flexibility, one per period, in W
   // Day-ahead price/intensity forecast, one per period. The Day-ahead tab feeds this with the
   // current Ofgem price cap unit rate (currency/kWh, flat across all periods) from the
-  // UtilityPrices.co.uk API when "Minimise cost" is selected, or otherwise with the regional carbon
-  // intensity forecast (gCO2/kWh) from the National Grid ESO Carbon Intensity API - the
-  // Allocate/cost arithmetic below runs unmodified either way, yielding currency or gCO2.
+  // UtilityPrices.co.uk API when "Minimise cost" is selected, the regional carbon intensity
+  // forecast (gCO2/kWh) from the National Grid ESO Carbon Intensity API when "Minimise carbon" is
+  // selected, or a flat/neutral series for "Minimise risk" - risk doesn't optimise against cost or
+  // carbon at all (see DayAheadPanel's neutralTariff/riskPeriods), it only needs the shave phase's
+  // unconditional demand-above-limit coverage, which runs regardless of tariff.
   Tariff: number[];
   PeriodHours: number;
   Recurrence: Recurrence | string;

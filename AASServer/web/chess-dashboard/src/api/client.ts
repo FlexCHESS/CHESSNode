@@ -11,6 +11,7 @@ import type {
   KpiSeries,
   OptimiserRequest,
   OptimiserResponse,
+  SubmodelElementRow,
 } from "../types";
 
 // Talks to the routes CHESSNetworkController.cs exposes:
@@ -621,4 +622,76 @@ export async function runDayAhead(settings: ConnectionSettings, request: DayAhea
     method: "POST",
     body: JSON.stringify(request),
   });
+}
+
+// --- Submodel elements drill-down (Network & capabilities tab) -------------------------------
+// GET {baseUrl}/aas/3.0/aas/submodels/{chessId}{submodel}/submodel-elements/$value - the AAS
+// "ValueOnly" representation (AssetAdministrationShellAPIApi.GetAllSubmodelElementsValueOnlyAAS),
+// published through the gateway under its own "/aas" context + "3.0" version (confirmed against
+// the live server - distinct from the "/chess/1.0" and "/opt/1.0.0" contexts the rest of this
+// file talks to, and from that controller's own `/api/v3.0/...` source-level route, which isn't
+// published at all). The id path segment is the submodel twin's own dtId, "{chessId}{submodel}"
+// concatenated with NO separator (confirmed live, e.g. "it-bess-blg1-chess1-simEnergyEntity").
+//
+// The response is a bare JSON array (no wrapper object), and - because the controller builds it
+// by hand-concatenating a JSON string server-side rather than serializing a model through the
+// app's usual camelCase contract resolver - each element keeps the PascalCase keys it was
+// written with: Id (the submodel *element* twin's own dtId, not a short display name - the
+// server doesn't return idShort/displayName/semanticId in this representation), DataType,
+// LevelType, ValueFormat, Symbol, Unit, Value.
+
+interface RawSubmodelElementValue {
+  Id?: string;
+  DataType?: string;
+  LevelType?: string;
+  ValueFormat?: string;
+  Symbol?: string;
+  Unit?: string;
+  Value?: string | number | null;
+}
+
+function normalizeSubmodelElement(raw: RawSubmodelElementValue): SubmodelElementRow {
+  return {
+    id: raw.Id,
+    value: raw.Value === null || raw.Value === undefined ? undefined : String(raw.Value),
+    unit: raw.Unit,
+    dataType: raw.DataType,
+    symbol: raw.Symbol,
+    levelType: raw.LevelType,
+    valueFormat: raw.ValueFormat,
+  };
+}
+
+// Demo-mode stand-in - there's no digital twin behind a mock asset to query, so this returns a
+// small illustrative set keyed by submodel name, enough to exercise the drill-down UI without a
+// live AAS server. Falls back to an empty list for any submodel name not listed here.
+const DEMO_SUBMODEL_ELEMENTS: Record<string, SubmodelElementRow[]> = {
+  Nameplate: [
+    { id: "ManufacturerName", value: "Demo Energy Systems", dataType: "STRING" },
+    { id: "YearOfConstruction", value: "2023", dataType: "STRING" },
+  ],
+  Operational: [{ id: "OperatingHours", value: "8214", unit: "h", dataType: "INTEGER_MEASURE" }],
+  EnergyStorage: [
+    { id: "RatedCapacity", value: "60000", unit: "Wh", dataType: "INTEGER_MEASURE" },
+    { id: "RatedPower", value: "2000", unit: "W", dataType: "INTEGER_MEASURE" },
+  ],
+  ChargingPoint: [
+    { id: "MaxChargePower", value: "7400", unit: "W", dataType: "INTEGER_MEASURE" },
+    { id: "ConnectorType", value: "Type2", dataType: "STRING" },
+  ],
+  HVAC: [{ id: "RatedThermalPower", value: "9000", unit: "W", dataType: "INTEGER_MEASURE" }],
+};
+
+export async function fetchSubmodelElements(
+  settings: ConnectionSettings,
+  chessId: string,
+  submodel: string
+): Promise<SubmodelElementRow[]> {
+  if (settings.mode === "demo") return DEMO_SUBMODEL_ELEMENTS[submodel] ?? [];
+  const id = `${chessId}${submodel}`;
+  const res = await liveFetch<RawSubmodelElementValue[]>(
+    settings,
+    `/aas/3.0/aas/submodels/${encodeURIComponent(id)}/submodel-elements/$value`
+  );
+  return (res ?? []).map(normalizeSubmodelElement);
 }

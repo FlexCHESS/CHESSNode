@@ -1521,6 +1521,14 @@ namespace IO.Swagger.Controllers
             Double totalCost = 0;
             Double baselineCost = 0;
 
+            // A period where any asset discharges can never also have another (or the same) asset
+            // charging - one asset drawing from the grid while another feeds into it in the same
+            // period isn't a sensible fleet schedule, even though each move is individually
+            // profitable. Discharge (shave, then arbitrage) always runs before charge/replenish
+            // below, so recording it here and checking it there is enough to keep the two phases
+            // mutually exclusive per period.
+            Boolean[] dischargedThisPeriod = new Boolean[periods];
+
             for (Int32 t = 0; t < periods; t++)
             {
                 Double baselineWh = demand[t] * periodHours;
@@ -1547,6 +1555,7 @@ namespace IO.Swagger.Controllers
                     deficitWh -= use;
                     servedWh += use;
                     totalCost += use * r.CostPerWh;
+                    dischargedThisPeriod[t] = true;
                     if (balanced) remainingBalancedDischargeCap[r.ChessId ?? ""] -= use;
                 }
 
@@ -1587,6 +1596,7 @@ namespace IO.Swagger.Controllers
                     gridImport[t] -= use;
                     totalCost -= tariff[t] / 1000.0 * use;
                     totalCost += use * r.CostPerWh;
+                    dischargedThisPeriod[t] = true;
                     if (balanced) remainingBalancedDischargeCap[r.ChessId ?? ""] -= use;
                 }
             }
@@ -1624,7 +1634,7 @@ namespace IO.Swagger.Controllers
             Dictionary<String, Double[]> chargeByPeriod = new Dictionary<String, Double[]>();
 
             IEnumerable<Int32> cheapestPeriodsFirst = Enumerable.Range(0, periods)
-                .Where(t => demand[t] < limit)
+                .Where(t => demand[t] < limit && !dischargedThisPeriod[t])
                 .OrderBy(t => tariff[t]);
 
             foreach (Int32 t in cheapestPeriodsFirst)

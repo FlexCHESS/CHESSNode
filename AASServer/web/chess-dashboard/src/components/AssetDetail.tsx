@@ -2,8 +2,10 @@ import type { ChessCapability, ChessStatusProfile } from "../types";
 import { statusColor } from "../statusColors";
 import { formatMoney, formatWh } from "../lib/time";
 import { FlexibilityTimeline } from "./FlexibilityTimeline";
+import { SubmodelDrilldown } from "./SubmodelDrilldown";
 
 export function AssetDetail({ capability, profile }: { capability: ChessCapability; profile?: ChessStatusProfile }) {
+  const submodels = capability.submodels?.trim() ? capability.submodels.trim().split(/\s+/) : [];
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
       <div className="card">
@@ -20,7 +22,17 @@ export function AssetDetail({ capability, profile }: { capability: ChessCapabili
           <dt>Version</dt>
           <dd>{capability.version}</dd>
           <dt>Submodels</dt>
-          <dd>{capability.submodels?.trim() || "—"}</dd>
+          <dd>
+            {submodels.length ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                {submodels.map((submodel) => (
+                  <SubmodelDrilldown key={`${capability.id}-${submodel}`} chessId={capability.id} submodel={submodel} />
+                ))}
+              </div>
+            ) : (
+              "—"
+            )}
+          </dd>
         </dl>
       </div>
 
