@@ -56,9 +56,11 @@ export function mergeSchedulesByAsset(
   lookup?: (id: string) => { identifier: string; location: string } | undefined
 ): ChessStatusProfile[] {
   const byId = new Map<string, ChessStatusProfile>();
+  const sourceCount = new Map<string, number>();
 
   for (const s of schedules) {
     const meta = lookup?.(s.id);
+    sourceCount.set(s.id, (sourceCount.get(s.id) ?? 0) + 1);
     const existing = byId.get(s.id);
     if (existing) {
       existing.status = [...existing.status, ...s.status];
@@ -72,8 +74,19 @@ export function mergeSchedulesByAsset(
     }
   }
 
-  for (const p of byId.values()) {
-    p.status = mergeSequentialWindows(p.status);
+  // Only re-merge an id's windows when they actually came from more than one source schedule
+  // entry - the case this function exists for. A single entry's own windows were already built
+  // (and, where a run would otherwise cross a day boundary, deliberately split - see
+  // CHESSNetworkController.BuildSchedules) by whoever produced this schedule, on a basis that
+  // knows which period each window covers. Re-merging by wall-clock-minute adjacency alone can't
+  // tell a window ~24h later that merely starts near the same clock time from a genuinely
+  // adjacent one, so doing it unconditionally glued an already-correct day-boundary split back
+  // into one window - reintroducing "looks like it's using far more than the asset's current SOC
+  // allows" for exactly the periods that split was there to keep apart.
+  for (const [id, p] of byId) {
+    if ((sourceCount.get(id) ?? 0) > 1) {
+      p.status = mergeSequentialWindows(p.status);
+    }
   }
 
   return Array.from(byId.values());
