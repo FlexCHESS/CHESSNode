@@ -164,10 +164,11 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
   const [tiError, setTiError] = useState<string | null>(null);
 
   // "Minimise risk" adds two tools on top of the carbon-forecast-as-proxy-cost series every
-  // non-cost objective already uses: an overprovision factor (inflates the demand forecast by a
-  // safety margin before scheduling, hedging against the forecast itself being wrong) and an
-  // asset-unavailability impact comparison, computed entirely from the single schedule result
-  // already on screen - see `exclusionImpact` below.
+  // non-cost objective already uses: a demand scaling factor (multiplies the forecast before
+  // scheduling - above 1 hedges against the forecast underestimating real demand, below 1 tests
+  // the opposite: what if the forecast overestimates it and less gets scheduled than will
+  // actually be needed) and an asset-unavailability impact comparison, computed entirely from the
+  // single schedule result already on screen - see `exclusionImpact` below.
   const [overprovisionFactor, setOverprovisionFactor] = useState(1);
   const [excludedAssetIds, setExcludedAssetIds] = useState<Set<string>>(new Set());
 
@@ -329,7 +330,7 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
       demand.map((d, h) => ({
         hour: periodHourLabel(previewAnchorHour, h, 1),
         Demand: d,
-        ...(showOverprovisionedDemand ? { "Overprovisioned demand": effectiveDemand[h] } : {}),
+        ...(showOverprovisionedDemand ? { "Scaled demand": effectiveDemand[h] } : {}),
         ...(isRiskMode ? {} : { [seriesName]: activeSeries ? activeSeries[h] : undefined }),
       })),
     [demand, effectiveDemand, showOverprovisionedDemand, activeSeries, seriesName, isRiskMode, previewAnchorHour]
@@ -370,21 +371,19 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
   }
 
   // Recomputes the impact of excluding one or more assets' flexibility from an already-computed
-  // result, entirely client-side - no extra API calls. Each asset's merged schedule windows carry
-  // the Wh they were allocated (`capacity`, the authoritative wire field - `capacityEnd` is only
-  // reliably populated in demo mode) and a start/end time; that Wh is assumed split evenly across
-  // the periods the window spans (allocation doesn't return a finer-grained per-period split for
-  // an individual asset). Removing a discharge window's Wh means that deficit reverts to grid
-  // import (adds back); removing a charge window's Wh means that replenishment demand disappears
-  // (subtracts).
-  //
-  // Under "Minimise risk" the schedule itself may have been computed against an inflated,
-  // overprovisioned demand curve (a safety margin, not a forecast of what will actually be drawn) -
-  // so `result.periods[].gridImport`/`.demand` reflect that inflated figure, not the real one. The
-  // net Wh benefit flexibility provided under that inflated run is still the right thing to carry
-  // forward (that's the whole point of scheduling extra margin), but unserved energy/cost need to
-  // be judged against what will actually be drawn - the real, un-inflated `demand` forecast -
-  // otherwise excluding an asset would compare against a demand figure nobody expects to see.
+  // result, entirely client-side - no extra API calls. The result's own per-period grid
+  // import/unserved (result.periods[].gridImport/.unserved, and their sum result.unservedEnergy)
+  // is the cumulative total across every asset the allocator used - deliberately NOT
+  // re-derived from demand curves or any other indirect reconstruction here, since that's an
+  // easy way to introduce a mismatch between "what the backend actually computed" and "what this
+  // approximates". Excluding an asset simply means subtracting its own contribution back out of
+  // that cumulative total: each excluded schedule window carries the Wh it was allocated
+  // (`capacity`, the authoritative wire field - `capacityEnd` is only reliably populated in demo
+  // mode), and removing a discharge or curtailment window's Wh means that much energy reverts to
+  // grid import (added back on top of what was already imported); removing a charge window's Wh
+  // means that much import was never actually needed (subtracted). Recomputing unserved against
+  // the same limit the result already used then gives a figure on exactly the same basis as
+  // result.unservedEnergy, not a parallel, separately-derived one.
   const exclusionImpact = useMemo(() => {
     if (!result || excludedAssetIds.size === 0) return null;
     const periodHours = result.periodHours || 1;
@@ -432,10 +431,7 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
 
     let unservedEnergy = 0;
     const periods_ = result.periods.map((p) => {
-      const scheduledDemandWh = p.demand * periodHours; // what the schedule actually ran against (may be inflated)
-      const realDemandWh = (resultDemand?.[p.period] ?? p.demand) * periodHours; // what will actually be drawn
-      const netFlexWh = scheduledDemandWh - p.gridImport * periodHours; // net Wh the schedule's flexibility removed from import
-      const gridImportWh = Math.max(0, realDemandWh - (netFlexWh - deltaWh[p.period]));
+      const gridImportWh = Math.max(0, p.gridImport * periodHours + deltaWh[p.period]);
       const gridImportW = gridImportWh / periodHours;
       const unservedW = Math.max(0, gridImportW - result.limit);
       unservedEnergy += unservedW * periodHours;
@@ -443,7 +439,7 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
     });
 
     return { periods: periods_, unservedEnergy };
-  }, [result, excludedAssetIds, resultDemand, resultAnchorHour]);
+  }, [result, excludedAssetIds, resultAnchorHour]);
 
   // "Minimise risk"'s own measure: how much of the deliberately-added overprovision margin still
   // went unserved - not currency or carbon. `p.demand` is the inflated curve the schedule actually
@@ -452,25 +448,51 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
   // sum unserved and buffer across the whole day first, then divide once, rather than averaging
   // per-period ratios - that avoids periods with zero buffer (overprovisionFactor was 1, or the
   // period's own demand needed no margin) blowing up or skewing the average.
+  //
+  // overprovisionFactor defaults to 1 (no deliberate margin), which makes every period's buffer
+  // exactly zero - with no fallback, every risk figure below would read a flat 0 forever,
+  // completely independent of anything else going on (including an asset being excluded), which
+  // is not "no risk", just "nothing to divide by". Falls back to the real demand itself as the
+  // denominator in that case, so risk still means something (fraction of actual demand left
+  // unserved) instead of unconditionally reading zero.
   const riskPeriods = useMemo(() => {
     if (!result || !isRiskMode) return null;
     const periodHours = result.periodHours || 1;
     let totalBufferWh = 0;
+    let totalRealDemandWh = 0;
     let baselineUnservedWh = 0;
-    const perPeriod = result.periods.map((p) => {
+    const bufferByPeriod = result.periods.map((p) => {
       const realDemand = resultDemand?.[p.period] ?? p.demand;
       const bufferWh = Math.max(0, p.demand - realDemand) * periodHours;
       totalBufferWh += bufferWh;
-      baselineUnservedWh += Math.max(0, p.demand - result.limit) * periodHours;
-      return bufferWh > 0 ? (p.unserved * periodHours) / bufferWh : 0;
+      totalRealDemandWh += realDemand * periodHours;
+      baselineUnservedWh += Math.max(0, realDemand - result.limit) * periodHours;
+      return bufferWh;
     });
+    const denominator = totalBufferWh > 0 ? totalBufferWh : totalRealDemandWh;
+    const periodDenominator = (i: number) => {
+      if (bufferByPeriod[i] > 0) return bufferByPeriod[i];
+      const realDemand = resultDemand?.[result.periods[i].period] ?? result.periods[i].demand;
+      return realDemand * periodHours;
+    };
+    const perPeriod = result.periods.map((p, i) => {
+      const d = periodDenominator(i);
+      return d > 0 ? (p.unserved * periodHours) / d : 0;
+    });
+    const perPeriodExcluded = exclusionImpact
+      ? exclusionImpact.periods.map((p, i) => {
+          const d = periodDenominator(i);
+          return d > 0 ? (p.unserved * periodHours) / d : 0;
+        })
+      : null;
     return {
       perPeriod,
-      totalBufferWh,
-      predictedRisk: totalBufferWh > 0 ? result.unservedEnergy / totalBufferWh : 0,
-      baselineRisk: totalBufferWh > 0 ? baselineUnservedWh / totalBufferWh : 0,
+      perPeriodExcluded,
+      totalBufferWh: denominator,
+      predictedRisk: denominator > 0 ? result.unservedEnergy / denominator : 0,
+      baselineRisk: denominator > 0 ? baselineUnservedWh / denominator : 0,
     };
-  }, [result, resultDemand, isRiskMode]);
+  }, [result, resultDemand, isRiskMode, exclusionImpact]);
 
   // `p.demand` echoes back whatever was actually sent as the request's Demand - under "Minimise
   // risk" with an overprovision factor applied, that's the inflated curve, not what will actually
@@ -485,6 +507,9 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
             "Grid import": p.gridImport,
             ...(exclusionImpact ? { "Grid import (selected unavailable)": exclusionImpact.periods[i].gridImport } : {}),
             [costSeriesName]: isRiskMode ? riskPeriods?.perPeriod[i] ?? 0 : p.cost,
+            ...(isRiskMode && riskPeriods?.perPeriodExcluded
+              ? { [`${costSeriesName} (selected unavailable)`]: riskPeriods.perPeriodExcluded[i] }
+              : {}),
           }))
         : [],
     [result, costSeriesName, exclusionImpact, resultDemand, isRiskMode, riskPeriods, resultAnchorHour]
@@ -719,24 +744,29 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
           </div>
         ) : isRiskMode ? (
           <div className="field" style={{ marginTop: 18 }}>
-            <label htmlFor="overprovision-factor">Overprovision factor (demand safety margin)</label>
+            <label htmlFor="overprovision-factor">Demand scaling factor (over/under-provision test)</label>
             <input
               id="overprovision-factor"
               type="range"
-              min={1}
-              max={4}
+              min={0}
+              max={2}
               step={0.05}
               value={overprovisionFactor}
               onChange={(e) => setOverprovisionFactor(Number(e.target.value))}
             />
             <span className="hint">
               {`${(overprovisionFactor * 100).toFixed(0)}% of forecast demand`}
-              {overprovisionFactor !== 1 && " - scheduling against the inflated curve below to hedge against the forecast itself being wrong."}
+              {overprovisionFactor > 1 &&
+                " - scheduling against the inflated curve below to hedge against the forecast underestimating real demand."}
+              {overprovisionFactor < 1 &&
+                " - scheduling against the deflated curve below to test what happens if the forecast overestimates real demand."}
             </span>
             <span className="hint" style={{ display: "block", marginTop: 8 }}>
               "Minimise risk" doesn't optimise against cost or carbon - the risk measure shown on the
-              graphs below is unserved demand as a fraction of this overprovision buffer (the extra
-              demand the margin above adds), i.e. how much of the safety margin still wasn't enough.
+              graphs below is unserved demand as a fraction of this margin's buffer (the extra demand
+              it adds above 100%), i.e. how much of the safety margin still wasn't enough. Below 100%
+              there's no buffer to measure against, so risk falls back to a fraction of total real
+              demand instead.
             </span>
           </div>
         ) : (
@@ -797,7 +827,7 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
               <Line
                 yAxisId="power"
                 type="monotone"
-                dataKey="Overprovisioned demand"
+                dataKey="Scaled demand"
                 stroke="var(--series-3)"
                 strokeWidth={2}
                 strokeDasharray="4 4"
@@ -873,7 +903,15 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
                   </div>
                   <div className="stat-tile">
                     <span className="label">Change vs computed result</span>
-                    <span className="value" style={{ color: exclusionImpact.unservedEnergy > result.unservedEnergy ? "var(--status-critical)" : undefined }}>
+                    <span
+                      className="value"
+                      style={{
+                        color:
+                          exclusionImpact.unservedEnergy > result.unservedEnergy
+                            ? "var(--status-critical)"
+                            : undefined,
+                      }}
+                    >
                       {formatSeriesValue(
                         riskPeriods.totalBufferWh > 0
                           ? (exclusionImpact.unservedEnergy - result.unservedEnergy) / riskPeriods.totalBufferWh
@@ -889,7 +927,15 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
                   </div>
                   <div className="stat-tile">
                     <span className="label">Change vs computed result</span>
-                    <span className="value" style={{ color: exclusionImpact.unservedEnergy > result.unservedEnergy ? "var(--status-critical)" : undefined }}>
+                    <span
+                      className="value"
+                      style={{
+                        color:
+                          exclusionImpact.unservedEnergy > result.unservedEnergy
+                            ? "var(--status-critical)"
+                            : undefined,
+                      }}
+                    >
                       {((exclusionImpact.unservedEnergy - result.unservedEnergy) / 1000).toFixed(2)} kWh
                     </span>
                   </div>
@@ -989,7 +1035,16 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
                   contentStyle={{ background: "var(--surface-2)", border: "1px solid var(--border)", borderRadius: 8, fontSize: 12.5 }}
                   formatter={(value) => formatSeriesValue(Number(value))}
                 />
+                {isRiskMode && riskPeriods?.perPeriodExcluded && <Legend wrapperStyle={{ fontSize: 12.5, color: "var(--text-secondary)" }} />}
                 <Bar dataKey={costSeriesName} fill="var(--series-1)" radius={[4, 4, 0, 0]} maxBarSize={22} />
+                {isRiskMode && riskPeriods?.perPeriodExcluded && (
+                  <Bar
+                    dataKey={`${costSeriesName} (selected unavailable)`}
+                    fill="var(--status-critical)"
+                    radius={[4, 4, 0, 0]}
+                    maxBarSize={22}
+                  />
+                )}
               </BarChart>
             </ResponsiveContainer>
           </div>
