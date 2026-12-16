@@ -1706,185 +1706,231 @@ namespace IO.Swagger.Controllers
                 totalCost += tariff[t] / 1000.0 * importWh;
             }
 
-            // Arbitrage: the shave above only covers genuine deficit (demand over the limit) - but
-            // any period where demand is already under the limit, or a deficit period already
-            // shaved down to it, can still have import displaced further whenever a resource is
-            // cheaper than that period's tariff (currency/kWh, or gCO2/kWh for "Minimise carbon" -
-            // the comparison holds either way). That's a real saving beyond what the hard limit
-            // strictly requires, so it's always worth taking. Process periods priciest-tariff-first
-            // (maximise savings per Wh of scarce resource) and resources cheapest-first (as
-            // elsewhere) - dischargeResources is already sorted ascending by CostPerWh, so once one
-            // resource isn't profitable in a period, no later (pricier) one will be either.
-            foreach (Int32 t in Enumerable.Range(0, periods).OrderByDescending(tt => tariff[tt]))
+            // Arbitrage discharge, curtailment arbitrage, and replenish/charge below all act on
+            // whatever the CURRENT trajectory happens to be - a charge in one cycle can free up
+            // (or create) new discharge headroom for a later cycle, and a discharge can likewise
+            // free up new charge headroom, so a single pass through all three only ever finds "one
+            // cycle" of charge/discharge. Repeating the three together until a cycle makes no
+            // further allocation (or a generous iteration cap) lets the allocator discover genuine
+            // multi-cycle use of an asset's capacity within the day - e.g. charge overnight,
+            // discharge the morning peak, charge again midday, discharge the evening peak - rather
+            // than stopping after the first pair. The shave phase above isn't repeated here: it's
+            // a one-time hard-constraint sweep (genuine deficit against the real limit), not an
+            // open-ended profit search.
+            const Double cycleEpsilonWh = 1e-6;
+            Boolean anyAllocatedThisCycle = true;
+            Double finalToReplenish = 0;
+            for (Int32 cycle = 0; cycle < periods && anyAllocatedThisCycle; cycle++)
             {
-                foreach (FlexResource r in dischargeResources)
+                anyAllocatedThisCycle = false;
+
+                // Arbitrage: the shave above only covers genuine deficit (demand over the limit) -
+                // but any period where demand is already under the limit, or a deficit period
+                // already shaved down to it, can still have import displaced further whenever a
+                // resource is cheaper than that period's tariff (currency/kWh, or gCO2/kWh for
+                // "Minimise carbon" - the comparison holds either way). That's a real saving beyond
+                // what the hard limit strictly requires, so it's always worth taking. Process
+                // periods priciest-tariff-first (maximise savings per Wh of scarce resource) and
+                // resources cheapest-first (as elsewhere) - dischargeResources is already sorted
+                // ascending by CostPerWh, so once one resource isn't profitable in a period, no
+                // later (pricier) one will be either. Excludes any period a previous cycle already
+                // charged in (chargedThisPeriod persists across cycles, same as
+                // dischargedThisPeriod does for the replenish side below) - a later cycle
+                // rediscovering that same period as a discharge opportunity would mean buying and
+                // immediately selling back the same hour's energy, never a sensible outcome.
+                foreach (Int32 t in Enumerable.Range(0, periods).Where(tt => chargedThisPeriod[tt] <= 0).OrderByDescending(tt => tariff[tt]))
                 {
-                    if (gridImport[t] <= 0) break;
-                    if (r.Remaining <= 0 || t < r.EligibleStart || t > r.EligibleEnd) continue;
-                    if (r.CostPerWh >= tariff[t] / 1000.0) break;
-                    Double use = Math.Min(gridImport[t], r.Remaining);
-                    use = Math.Min(use, PowerHeadroomWh(r, t, periodHours));
-                    use = Math.Min(use, MaxDischargeWh(r, t));
-                    if (use <= 0) continue;
+                    foreach (FlexResource r in dischargeResources)
+                    {
+                        if (gridImport[t] <= 0) break;
+                        if (r.Remaining <= 0 || t < r.EligibleStart || t > r.EligibleEnd) continue;
+                        if (r.CostPerWh >= tariff[t] / 1000.0) break;
+                        Double use = Math.Min(gridImport[t], r.Remaining);
+                        use = Math.Min(use, PowerHeadroomWh(r, t, periodHours));
+                        use = Math.Min(use, MaxDischargeWh(r, t));
+                        if (use <= 0) continue;
+                        if (balanced)
+                        {
+                            Double cap = remainingBalancedDischargeCap.TryGetValue(r.ChessId ?? "", out Double c) ? c : 0;
+                            use = Math.Min(use, cap);
+                            if (use <= 0) continue;
+                        }
+                        r.Remaining -= use;
+                        r.Used += use;
+                        r.Allocations.Add((t, use));
+                        ApplyToTrajectory(r, t, use);
+                        gridImport[t] -= use;
+                        totalCost -= tariff[t] / 1000.0 * use;
+                        totalCost += use * r.CostPerWh;
+                        dischargedThisPeriod[t] = true;
+                        if (balanced) remainingBalancedDischargeCap[r.ChessId ?? ""] -= use;
+                        if (use > cycleEpsilonWh) anyAllocatedThisCycle = true;
+                    }
+                }
+
+                // Curtailment arbitrage: mirrors the discharge arbitrage pass just above - a
+                // curtailable load (e.g. an EV charger slowing its own draw) is worth cutting at
+                // any period where that's cheaper than importing, not only when genuinely unserved
+                // demand forces it (see the last-resort pass further below). Unlike discharge, a
+                // curtailed load has no storage behind it - no SOC trajectory to respect, and no
+                // exclusivity with charging to enforce (cutting one asset's own demand while
+                // another asset's battery charges in the same period is perfectly sensible, so
+                // this never sets dischargedThisPeriod). curtailResources is already sorted
+                // ascending by CostPerWh.
+                foreach (Int32 t in Enumerable.Range(0, periods).OrderByDescending(tt => tariff[tt]))
+                {
+                    foreach (FlexResource r in curtailResources)
+                    {
+                        if (gridImport[t] <= 0) break;
+                        if (r.Remaining <= 0 || t < r.EligibleStart || t > r.EligibleEnd) continue;
+                        if (r.CostPerWh >= tariff[t] / 1000.0) break;
+                        Double use = Math.Min(gridImport[t], r.Remaining);
+                        use = Math.Min(use, PowerHeadroomWh(r, t, periodHours));
+                        if (use <= 0) continue;
+                        r.Remaining -= use;
+                        r.Used += use;
+                        r.Allocations.Add((t, use));
+                        gridImport[t] -= use;
+                        totalCost -= tariff[t] / 1000.0 * use;
+                        totalCost += use * r.CostPerWh;
+                        if (use > cycleEpsilonWh) anyAllocatedThisCycle = true;
+                    }
+                }
+
+                // The "replenish obligation" bookkeeping below (remainingToReplenishByAsset/
+                // toReplenish) is what gives "balanceAssets" its meaning: without it, a SOC-tracked
+                // asset's day-total charge and discharge are only ever bounded by its own
+                // trajectory (never below empty, never above full), with no requirement that the
+                // two end up equal - so a cost-driven schedule is free to end the day
+                // net-discharged or net-charged relative to where it started, i.e. treating the
+                // asset as a net producer or consumer of energy for the day rather than daily
+                // storage. That's fine, and is exactly what happens when balanceAssets is off.
+                // When it's on, SOC-tracked resources join this pool too, so their day-total charge
+                // is additionally capped at their day-total discharge (and - via AllocateDayAhead's
+                // iterative tightening - pushed up to match it exactly), on top of (not instead of)
+                // their own trajectory. Recomputed fresh every cycle from each asset's current
+                // cumulative discharge minus charge (both grow across cycles), rather than
+                // decremented once up front, so a later cycle's new discharge correctly reopens an
+                // obligation that an earlier cycle's charge had already satisfied.
+                //
+                // Non-balanced: a single shared pool - any charge resource may repay any asset's
+                // discharge, SOC-tracked or not. Balanced: one pool per asset, seeded with exactly
+                // what that asset used above, so its own charge resources can only ever recharge
+                // its own discharge. There is no separate chronological "charge can't happen before
+                // its own discharge that same day" check: plenty of real templates (e.g. a battery
+                // that charges overnight then discharges at the morning and evening peaks)
+                // legitimately charge before they discharge, and a per-period ordering check would
+                // zero those out entirely.
+                Dictionary<String, Double> dischargeUsedByAsset = dischargeResources
+                    .GroupBy(r => r.ChessId ?? "").ToDictionary(g => g.Key, g => g.Sum(r => r.Used));
+                Dictionary<String, Double> chargeUsedByAsset = chargeResources
+                    .GroupBy(r => r.ChessId ?? "").ToDictionary(g => g.Key, g => g.Sum(r => r.Used));
+                Dictionary<String, Double> remainingToReplenishByAsset = balanced
+                    ? dischargeUsedByAsset.ToDictionary(
+                        kv => kv.Key,
+                        kv => Math.Max(0, kv.Value - (chargeUsedByAsset.TryGetValue(kv.Key, out Double cu) ? cu : 0)))
+                    : null;
+                Double toReplenish = balanced
+                    ? remainingToReplenishByAsset.Values.Sum()
+                    : Math.Max(0,
+                        dischargeResources.Where(r => !HasSoc(r)).Sum(r => r.Used)
+                        - chargeResources.Where(r => !HasSoc(r)).Sum(r => r.Used));
+
+                IEnumerable<Int32> cheapestPeriodsFirst = Enumerable.Range(0, periods)
+                    .Where(t => demand[t] < limit && !dischargedThisPeriod[t])
+                    .OrderBy(t => tariff[t]);
+
+                foreach (Int32 t in cheapestPeriodsFirst)
+                {
+                    Double headroomWh = (limit - demand[t]) * periodHours - chargedThisPeriod[t];
+
+                    // SOC-tracked resources charge purely against their own asset's trajectory when
+                    // unbalanced - no replenish obligation, no competing with (or counting against)
+                    // any other asset's pool, since each asset's own trajectory already keeps it
+                    // physically isolated. When balanced, they go through pass 1/2 below instead,
+                    // same as any other resource, so their day-total charge gets pushed toward
+                    // their day-total discharge too.
+                    if (!balanced)
+                    {
+                        foreach (FlexResource r in chargeResources)
+                        {
+                            if (headroomWh <= 0) break;
+                            if (!HasSoc(r)) continue;
+                            if (r.Remaining <= 0 || t < r.EligibleStart || t > r.EligibleEnd) continue;
+                            Double use = new[] { headroomWh, r.Remaining, PowerHeadroomWh(r, t, periodHours), MaxChargeWh(r, t) }.Min();
+                            if (use <= 0) continue;
+                            r.Remaining -= use;
+                            r.Used += use;
+                            r.Allocations.Add((t, use));
+                            ApplyToTrajectory(r, t, use);
+                            headroomWh -= use;
+                            chargedThisPeriod[t] += use;
+                            gridImport[t] += use;
+                            totalCost += use * r.CostPerWh;
+                            totalCost += tariff[t] / 1000.0 * use;
+                            if (use > cycleEpsilonWh) anyAllocatedThisCycle = true;
+                        }
+                    }
+
+                    // Pass 1: resources actually repaying a tracked balanced asset's own discharge
+                    // (or, when unbalanced, any non-SOC charge resource against the single shared
+                    // pool - SOC ones are handled above instead) - capped by that asset's (or the
+                    // fleet's) own remaining target, so a charge-only asset in pass 2 can never
+                    // crowd out an asset that's still trying to recharge what it discharged.
+                    // MaxChargeWh still applies here for a SOC-tracked resource (a no-op
+                    // PositiveInfinity for everyone else) - the replenish obligation is an
+                    // additional cap, not a replacement for the trajectory.
+                    foreach (FlexResource r in chargeResources)
+                    {
+                        if (toReplenish <= 0 || headroomWh <= 0) break;
+                        if (!balanced && HasSoc(r)) continue; // handled above instead
+                        if (r.Remaining <= 0 || t < r.EligibleStart || t > r.EligibleEnd) continue;
+                        if (balanced && !remainingToReplenishByAsset.ContainsKey(r.ChessId ?? "")) continue; // handled in pass 2
+                        Double assetCap = balanced ? remainingToReplenishByAsset[r.ChessId ?? ""] : toReplenish;
+                        Double use = new[] { headroomWh, r.Remaining, toReplenish, assetCap, PowerHeadroomWh(r, t, periodHours), MaxChargeWh(r, t) }.Min();
+                        if (use <= 0) continue;
+                        r.Remaining -= use;
+                        r.Used += use;
+                        r.Allocations.Add((t, use));
+                        ApplyToTrajectory(r, t, use);
+                        headroomWh -= use;
+                        toReplenish -= use;
+                        if (balanced) remainingToReplenishByAsset[r.ChessId ?? ""] -= use;
+                        chargedThisPeriod[t] += use;
+                        gridImport[t] += use;
+                        totalCost += use * r.CostPerWh;
+                        totalCost += tariff[t] / 1000.0 * use;
+                        if (use > cycleEpsilonWh) anyAllocatedThisCycle = true;
+                    }
+
+                    // Pass 2 (balanced only): charge-only assets (SOC-tracked or not) - nothing of
+                    // their own to repay, so let them use whatever headroom the tracked assets
+                    // above didn't need, same as they'd use unbalanced, without competing against
+                    // (or counting against) anyone else's recharge target.
                     if (balanced)
                     {
-                        Double cap = remainingBalancedDischargeCap.TryGetValue(r.ChessId ?? "", out Double c) ? c : 0;
-                        use = Math.Min(use, cap);
-                        if (use <= 0) continue;
-                    }
-                    r.Remaining -= use;
-                    r.Used += use;
-                    r.Allocations.Add((t, use));
-                    ApplyToTrajectory(r, t, use);
-                    gridImport[t] -= use;
-                    totalCost -= tariff[t] / 1000.0 * use;
-                    totalCost += use * r.CostPerWh;
-                    dischargedThisPeriod[t] = true;
-                    if (balanced) remainingBalancedDischargeCap[r.ChessId ?? ""] -= use;
-                }
-            }
-
-            // Curtailment arbitrage: mirrors the discharge arbitrage pass just above - a
-            // curtailable load (e.g. an EV charger slowing its own draw) is worth cutting at any
-            // period where that's cheaper than importing, not only when genuinely unserved demand
-            // forces it (see the last-resort pass further below). Unlike discharge, a curtailed
-            // load has no storage behind it - no SOC trajectory to respect, and no exclusivity
-            // with charging to enforce (cutting one asset's own demand while another asset's
-            // battery charges in the same period is perfectly sensible, so this never sets
-            // dischargedThisPeriod). curtailResources is already sorted ascending by CostPerWh.
-            foreach (Int32 t in Enumerable.Range(0, periods).OrderByDescending(tt => tariff[tt]))
-            {
-                foreach (FlexResource r in curtailResources)
-                {
-                    if (gridImport[t] <= 0) break;
-                    if (r.Remaining <= 0 || t < r.EligibleStart || t > r.EligibleEnd) continue;
-                    if (r.CostPerWh >= tariff[t] / 1000.0) break;
-                    Double use = Math.Min(gridImport[t], r.Remaining);
-                    use = Math.Min(use, PowerHeadroomWh(r, t, periodHours));
-                    if (use <= 0) continue;
-                    r.Remaining -= use;
-                    r.Used += use;
-                    r.Allocations.Add((t, use));
-                    gridImport[t] -= use;
-                    totalCost -= tariff[t] / 1000.0 * use;
-                    totalCost += use * r.CostPerWh;
-                }
-            }
-
-            // The "replenish obligation" bookkeeping below (remainingToReplenishByAsset/
-            // toReplenish) is what gives "balanceAssets" its meaning: without it, a SOC-tracked
-            // asset's day-total charge and discharge are only ever bounded by its own trajectory
-            // (never below empty, never above full), with no requirement that the two end up
-            // equal - so a cost-driven schedule is free to end the day net-discharged or
-            // net-charged relative to where it started, i.e. treating the asset as a net producer
-            // or consumer of energy for the day rather than daily storage. That's fine, and is
-            // exactly what happens when balanceAssets is off. When it's on, SOC-tracked resources
-            // join this pool too, so their day-total charge is additionally capped at their
-            // day-total discharge (and - via AllocateDayAhead's iterative tightening - pushed up
-            // to match it exactly), on top of (not instead of) their own trajectory.
-            //
-            // Non-balanced: a single shared pool - any charge resource may repay any asset's
-            // discharge, SOC-tracked or not. Balanced: one pool per asset, seeded with exactly
-            // what that asset used above, so its own charge resources can only ever recharge its
-            // own discharge. There is no separate chronological "charge can't happen before its
-            // own discharge that same day" check: plenty of real templates (e.g. a battery that
-            // charges overnight then discharges at the morning and evening peaks) legitimately
-            // charge before they discharge, and a per-period ordering check would zero those out
-            // entirely.
-            Dictionary<String, Double> remainingToReplenishByAsset = balanced
-                ? dischargeResources.GroupBy(r => r.ChessId ?? "").ToDictionary(g => g.Key, g => g.Sum(r => r.Used))
-                : null;
-            Double toReplenish = balanced ? remainingToReplenishByAsset.Values.Sum() : dischargeResources.Where(r => !HasSoc(r)).Sum(r => r.Used);
-
-            IEnumerable<Int32> cheapestPeriodsFirst = Enumerable.Range(0, periods)
-                .Where(t => demand[t] < limit && !dischargedThisPeriod[t])
-                .OrderBy(t => tariff[t]);
-
-            foreach (Int32 t in cheapestPeriodsFirst)
-            {
-                Double headroomWh = (limit - demand[t]) * periodHours - chargedThisPeriod[t];
-
-                // SOC-tracked resources charge purely against their own asset's trajectory when
-                // unbalanced - no replenish obligation, no competing with (or counting against)
-                // any other asset's pool, since each asset's own trajectory already keeps it
-                // physically isolated. When balanced, they go through pass 1/2 below instead, same
-                // as any other resource, so their day-total charge gets pushed toward their
-                // day-total discharge too.
-                if (!balanced)
-                {
-                    foreach (FlexResource r in chargeResources)
-                    {
-                        if (headroomWh <= 0) break;
-                        if (!HasSoc(r)) continue;
-                        if (r.Remaining <= 0 || t < r.EligibleStart || t > r.EligibleEnd) continue;
-                        Double use = new[] { headroomWh, r.Remaining, PowerHeadroomWh(r, t, periodHours), MaxChargeWh(r, t) }.Min();
-                        if (use <= 0) continue;
-                        r.Remaining -= use;
-                        r.Used += use;
-                        r.Allocations.Add((t, use));
-                        ApplyToTrajectory(r, t, use);
-                        headroomWh -= use;
-                        chargedThisPeriod[t] += use;
-                        gridImport[t] += use;
-                        totalCost += use * r.CostPerWh;
-                        totalCost += tariff[t] / 1000.0 * use;
+                        foreach (FlexResource r in chargeResources)
+                        {
+                            if (headroomWh <= 0) break;
+                            if (r.Remaining <= 0 || t < r.EligibleStart || t > r.EligibleEnd) continue;
+                            if (remainingToReplenishByAsset.ContainsKey(r.ChessId ?? "")) continue; // handled in pass 1
+                            Double use = new[] { headroomWh, r.Remaining, PowerHeadroomWh(r, t, periodHours), MaxChargeWh(r, t) }.Min();
+                            if (use <= 0) continue;
+                            r.Remaining -= use;
+                            r.Used += use;
+                            r.Allocations.Add((t, use));
+                            ApplyToTrajectory(r, t, use);
+                            headroomWh -= use;
+                            chargedThisPeriod[t] += use;
+                            gridImport[t] += use;
+                            totalCost += use * r.CostPerWh;
+                            totalCost += tariff[t] / 1000.0 * use;
+                            if (use > cycleEpsilonWh) anyAllocatedThisCycle = true;
+                        }
                     }
                 }
 
-                // Pass 1: resources actually repaying a tracked balanced asset's own discharge
-                // (or, when unbalanced, any non-SOC charge resource against the single shared
-                // pool - SOC ones are handled above instead) - capped by that asset's (or the
-                // fleet's) own remaining target, so a charge-only asset in pass 2 can never crowd
-                // out an asset that's still trying to recharge what it discharged. MaxChargeWh
-                // still applies here for a SOC-tracked resource (a no-op PositiveInfinity for
-                // everyone else) - the replenish obligation is an additional cap, not a
-                // replacement for the trajectory.
-                foreach (FlexResource r in chargeResources)
-                {
-                    if (toReplenish <= 0 || headroomWh <= 0) break;
-                    if (!balanced && HasSoc(r)) continue; // handled above instead
-                    if (r.Remaining <= 0 || t < r.EligibleStart || t > r.EligibleEnd) continue;
-                    if (balanced && !remainingToReplenishByAsset.ContainsKey(r.ChessId ?? "")) continue; // handled in pass 2
-                    Double assetCap = balanced ? remainingToReplenishByAsset[r.ChessId ?? ""] : toReplenish;
-                    Double use = new[] { headroomWh, r.Remaining, toReplenish, assetCap, PowerHeadroomWh(r, t, periodHours), MaxChargeWh(r, t) }.Min();
-                    if (use <= 0) continue;
-                    r.Remaining -= use;
-                    r.Used += use;
-                    r.Allocations.Add((t, use));
-                    ApplyToTrajectory(r, t, use);
-                    headroomWh -= use;
-                    toReplenish -= use;
-                    if (balanced) remainingToReplenishByAsset[r.ChessId ?? ""] -= use;
-                    chargedThisPeriod[t] += use;
-                    gridImport[t] += use;
-                    totalCost += use * r.CostPerWh;
-                    totalCost += tariff[t] / 1000.0 * use;
-                }
-
-                // Pass 2 (balanced only): charge-only assets (SOC-tracked or not) - nothing of
-                // their own to repay, so let them use whatever headroom the tracked assets above
-                // didn't need, same as they'd use unbalanced, without competing against (or
-                // counting against) anyone else's recharge target.
-                if (balanced)
-                {
-                    foreach (FlexResource r in chargeResources)
-                    {
-                        if (headroomWh <= 0) break;
-                        if (r.Remaining <= 0 || t < r.EligibleStart || t > r.EligibleEnd) continue;
-                        if (remainingToReplenishByAsset.ContainsKey(r.ChessId ?? "")) continue; // handled in pass 1
-                        Double use = new[] { headroomWh, r.Remaining, PowerHeadroomWh(r, t, periodHours), MaxChargeWh(r, t) }.Min();
-                        if (use <= 0) continue;
-                        r.Remaining -= use;
-                        r.Used += use;
-                        r.Allocations.Add((t, use));
-                        ApplyToTrajectory(r, t, use);
-                        headroomWh -= use;
-                        chargedThisPeriod[t] += use;
-                        gridImport[t] += use;
-                        totalCost += use * r.CostPerWh;
-                        totalCost += tariff[t] / 1000.0 * use;
-                    }
-                }
+                finalToReplenish = toReplenish;
             }
 
             // Last resort: whatever curtailment capacity the arbitrage pass above didn't already
@@ -1912,7 +1958,7 @@ namespace IO.Swagger.Controllers
                 }
             }
 
-            return (gridImport, unserved, totalCost, baselineCost, toReplenish);
+            return (gridImport, unserved, totalCost, baselineCost, finalToReplenish);
         }
 
         // Build the concrete per-CHESS schedule from each resource's allocations, merging
