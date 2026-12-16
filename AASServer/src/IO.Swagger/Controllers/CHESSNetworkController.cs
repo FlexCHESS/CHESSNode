@@ -1419,28 +1419,35 @@ namespace IO.Swagger.Controllers
         // respectively rather than whatever fractional instant the raw arithmetic would otherwise
         // give, since days past the first no longer have a meaningful "exact current time" to
         // anchor to.
-        private IoT.Services.ChessStatus BuildWindow(IoT.Services.ChessStatus template, Int32 startPeriod, Int32 endPeriod, Double wh, Double periodHours, String recurrence, Double anchorHour)
+        // Shared by BuildWindow and MergeSequentialWindows: the wall-clock start/end hour for a
+        // [startPeriod, endPeriod] range, with the same day-boundary special-casing either way -
+        // factored out so a merge of two separately-built windows is computed from their combined
+        // *period* range (unambiguous) rather than re-deriving it from their already-formatted
+        // "HH:mm" strings (ambiguous - "17:18" alone can't tell today from 22 hours from now).
+        private (Double StartHour, Double EndHour) ComputeWindowHours(Int32 startPeriod, Int32 endPeriod, Double periodHours, Double anchorHour)
         {
             Double spanHours = (endPeriod + 1 - startPeriod) * periodHours;
-            Double startHour, endHour;
             if (spanHours >= 24)
             {
                 // A window spanning the full horizon wraps all the way back around to its own
                 // start - represent that the same way the old midnight-anchored code represented
                 // "runs to the end of the day": one minute before it started, rather than a
                 // zero-width window.
-                startHour = Wrap24(anchorHour + startPeriod * periodHours);
-                endHour = Wrap24(startHour - 1.0 / 60.0);
+                Double startHour = Wrap24(anchorHour + startPeriod * periodHours);
+                return (startHour, Wrap24(startHour - 1.0 / 60.0));
             }
-            else
-            {
-                Boolean startsNewDay = startPeriod > 0
-                    && DayIndex(anchorHour, startPeriod, periodHours) > DayIndex(anchorHour, startPeriod - 1, periodHours);
-                Boolean endsBeforeNewDay =
-                    DayIndex(anchorHour, endPeriod + 1, periodHours) > DayIndex(anchorHour, endPeriod, periodHours);
-                startHour = startsNewDay ? 0 : Wrap24(anchorHour + startPeriod * periodHours);
-                endHour = endsBeforeNewDay ? 24 - 1.0 / 60.0 : Wrap24(anchorHour + (endPeriod + 1) * periodHours);
-            }
+            Boolean startsNewDay = startPeriod > 0
+                && DayIndex(anchorHour, startPeriod, periodHours) > DayIndex(anchorHour, startPeriod - 1, periodHours);
+            Boolean endsBeforeNewDay =
+                DayIndex(anchorHour, endPeriod + 1, periodHours) > DayIndex(anchorHour, endPeriod, periodHours);
+            return (
+                startsNewDay ? 0 : Wrap24(anchorHour + startPeriod * periodHours),
+                endsBeforeNewDay ? 24 - 1.0 / 60.0 : Wrap24(anchorHour + (endPeriod + 1) * periodHours));
+        }
+
+        private IoT.Services.ChessStatus BuildWindow(IoT.Services.ChessStatus template, Int32 startPeriod, Int32 endPeriod, Double wh, Double periodHours, String recurrence, Double anchorHour)
+        {
+            (Double startHour, Double endHour) = ComputeWindowHours(startPeriod, endPeriod, periodHours, anchorHour);
             return new IoT.Services.ChessStatus
             {
                 status = template.status,
@@ -1659,11 +1666,25 @@ namespace IO.Swagger.Controllers
                 for (Int32 tt = t; tt < periods; tt++) max = Math.Max(max, trajectory[tt]);
                 return Math.Max(0, capacityByAsset[r.ChessId ?? ""] - max);
             }
-            void ApplyToTrajectory(FlexResource r, Int32 t, Double use)
+            // The authoritative hard limit on an SOC-tracked asset's physical state of charge.
+            // Every call site below computes its own `use` via Math.Min(..., MaxDischargeWh(...))
+            // or Math.Min(..., MaxChargeWh(...)) first, so in normal operation this clamp is a
+            // no-op - but it's the one place that actually commits a change to the trajectory, so
+            // it re-clamps `use` to what the trajectory can still absorb right here and returns
+            // the amount actually applied, rather than trusting the caller's own arithmetic.
+            // Callers must use the returned value (not their original `use`) for every other piece
+            // of bookkeeping (Remaining, Used, Allocations, gridImport, cost) - that's what makes
+            // this a genuine hard limit rather than an advisory one a future call site could
+            // accidentally skip: nothing downstream can ever reflect more energy than this
+            // function actually allowed onto (or off) the trajectory, regardless of what `use` the
+            // caller asked for.
+            Double ApplyToTrajectory(FlexResource r, Int32 t, Double use)
             {
-                if (!storageByAsset.TryGetValue(r.ChessId ?? "", out Double[] trajectory)) return;
-                Double signedUse = r.IsDischarge ? -use : use;
+                if (!storageByAsset.TryGetValue(r.ChessId ?? "", out Double[] trajectory)) return use;
+                Double clampedUse = Math.Max(0, Math.Min(use, r.IsDischarge ? MaxDischargeWh(r, t) : MaxChargeWh(r, t)));
+                Double signedUse = r.IsDischarge ? -clampedUse : clampedUse;
                 for (Int32 tt = t; tt < periods; tt++) trajectory[tt] += signedUse;
+                return clampedUse;
             }
             Boolean HasSoc(FlexResource r) => storageByAsset.ContainsKey(r.ChessId ?? "");
 
@@ -1723,10 +1744,11 @@ namespace IO.Swagger.Controllers
                             use = Math.Min(use, cap);
                             if (use <= 0) continue;
                         }
+                        use = ApplyToTrajectory(r, t, use);
+                        if (use <= 0) continue;
                         r.Remaining -= use;
                         r.Used += use;
                         r.Allocations.Add((t, use));
-                        ApplyToTrajectory(r, t, use);
                         deficitWh -= use;
                         gridImport[t] -= use;
                         totalCost -= tariff[t] / 1000.0 * use;
@@ -1768,10 +1790,11 @@ namespace IO.Swagger.Controllers
                             use = Math.Min(use, cap);
                             if (use <= 0) continue;
                         }
+                        use = ApplyToTrajectory(r, t, use);
+                        if (use <= 0) continue;
                         r.Remaining -= use;
                         r.Used += use;
                         r.Allocations.Add((t, use));
-                        ApplyToTrajectory(r, t, use);
                         gridImport[t] -= use;
                         totalCost -= tariff[t] / 1000.0 * use;
                         totalCost += use * r.CostPerWh;
@@ -1872,10 +1895,11 @@ namespace IO.Swagger.Controllers
                             if (r.Remaining <= 0 || t < r.EligibleStart || t > r.EligibleEnd) continue;
                             Double use = new[] { headroomWh, r.Remaining, PowerHeadroomWh(r, t, periodHours), MaxChargeWh(r, t) }.Min();
                             if (use <= 0) continue;
+                            use = ApplyToTrajectory(r, t, use);
+                            if (use <= 0) continue;
                             r.Remaining -= use;
                             r.Used += use;
                             r.Allocations.Add((t, use));
-                            ApplyToTrajectory(r, t, use);
                             headroomWh -= use;
                             chargedThisPeriod[t] += use;
                             gridImport[t] += use;
@@ -1902,10 +1926,11 @@ namespace IO.Swagger.Controllers
                         Double assetCap = balanced ? remainingToReplenishByAsset[r.ChessId ?? ""] : toReplenish;
                         Double use = new[] { headroomWh, r.Remaining, toReplenish, assetCap, PowerHeadroomWh(r, t, periodHours), MaxChargeWh(r, t) }.Min();
                         if (use <= 0) continue;
+                        use = ApplyToTrajectory(r, t, use);
+                        if (use <= 0) continue;
                         r.Remaining -= use;
                         r.Used += use;
                         r.Allocations.Add((t, use));
-                        ApplyToTrajectory(r, t, use);
                         headroomWh -= use;
                         toReplenish -= use;
                         if (balanced) remainingToReplenishByAsset[r.ChessId ?? ""] -= use;
@@ -1929,10 +1954,11 @@ namespace IO.Swagger.Controllers
                             if (remainingToReplenishByAsset.ContainsKey(r.ChessId ?? "")) continue; // handled in pass 1
                             Double use = new[] { headroomWh, r.Remaining, PowerHeadroomWh(r, t, periodHours), MaxChargeWh(r, t) }.Min();
                             if (use <= 0) continue;
+                            use = ApplyToTrajectory(r, t, use);
+                            if (use <= 0) continue;
                             r.Remaining -= use;
                             r.Used += use;
                             r.Allocations.Add((t, use));
-                            ApplyToTrajectory(r, t, use);
                             headroomWh -= use;
                             chargedThisPeriod[t] += use;
                             gridImport[t] += use;
@@ -1986,14 +2012,16 @@ namespace IO.Swagger.Controllers
         // single window, so each asset gets at most one schedule entry.
         private List<CHESSStatus> BuildSchedules(IEnumerable<FlexResource> resources, Double periodHours, String recurrence, Double anchorHour)
         {
-            Dictionary<String, List<IoT.Services.ChessStatus>> windowsByAsset = new Dictionary<String, List<IoT.Services.ChessStatus>>();
+            Dictionary<String, List<(IoT.Services.ChessStatus Window, Int32 StartPeriod, Int32 EndPeriod)>> windowsByAsset =
+                new Dictionary<String, List<(IoT.Services.ChessStatus, Int32, Int32)>>();
             foreach (FlexResource r in resources)
             {
                 if (r.Used <= 0) continue;
                 r.Allocations.Sort((a, b) => a.Period.CompareTo(b.Period));
 
-                List<IoT.Services.ChessStatus> windows;
-                if (!windowsByAsset.TryGetValue(r.ChessId, out windows)) windowsByAsset[r.ChessId] = windows = new List<IoT.Services.ChessStatus>();
+                List<(IoT.Services.ChessStatus Window, Int32 StartPeriod, Int32 EndPeriod)> windows;
+                if (!windowsByAsset.TryGetValue(r.ChessId, out windows))
+                    windowsByAsset[r.ChessId] = windows = new List<(IoT.Services.ChessStatus, Int32, Int32)>();
 
                 Int32 runStart = r.Allocations[0].Period;
                 Int32 runEnd = runStart;
@@ -2010,16 +2038,16 @@ namespace IO.Swagger.Controllers
                     // capacity exactly what was actually allocated to those periods.
                     Boolean crossesMidnight = DayIndex(anchorHour, a.Period, periodHours) > DayIndex(anchorHour, runEnd, periodHours);
                     if (a.Period == runEnd + 1 && !crossesMidnight) { runEnd = a.Period; runWh += a.Wh; continue; }
-                    windows.Add(BuildWindow(r.Entry, runStart, runEnd, runWh, periodHours, recurrence, anchorHour));
+                    windows.Add((BuildWindow(r.Entry, runStart, runEnd, runWh, periodHours, recurrence, anchorHour), runStart, runEnd));
                     runStart = a.Period; runEnd = a.Period; runWh = a.Wh;
                 }
-                windows.Add(BuildWindow(r.Entry, runStart, runEnd, runWh, periodHours, recurrence, anchorHour));
+                windows.Add((BuildWindow(r.Entry, runStart, runEnd, runWh, periodHours, recurrence, anchorHour), runStart, runEnd));
             }
 
             List<CHESSStatus> schedules = new List<CHESSStatus>();
             foreach (var kv in windowsByAsset)
             {
-                schedules.Add(new CHESSStatus { identifier = kv.Key, id = kv.Key, status = MergeSequentialWindows(kv.Value).ToArray() });
+                schedules.Add(new CHESSStatus { identifier = kv.Key, id = kv.Key, status = MergeSequentialWindows(kv.Value, periodHours, anchorHour).ToArray() });
             }
             return schedules;
         }
@@ -2031,38 +2059,50 @@ namespace IO.Swagger.Controllers
             return h * 60 + m;
         }
 
-        // Folds windows that are sequential or overlapping in time *and* share the same status
-        // (e.g. two ForceDischarge windows contributed by different underlying resources that both
-        // cover, say, 05:00) into a single window spanning their combined range, summing their Wh -
-        // so a caller never sees an asset fragmented across near-duplicate windows just because the
-        // allocator drew on more than one underlying resource to serve it.
-        private List<IoT.Services.ChessStatus> MergeSequentialWindows(List<IoT.Services.ChessStatus> windows)
+        // Folds windows that are adjacent or overlapping *in period-index terms* and share the
+        // same status (e.g. two ForceDischarge windows contributed by different underlying
+        // resources that both cover, say, period 5) into a single window spanning their combined
+        // range, summing their Wh - so a caller never sees an asset fragmented across near-
+        // duplicate windows just because the allocator drew on more than one underlying resource
+        // to serve it.
+        //
+        // Must merge on period index, not on the windows' own already-formatted "HH:mm" strings:
+        // those carry no notion of which day they fall on, so two windows that are actually ~24h
+        // apart (e.g. one late in the horizon, one from right now) can land on wall-clock times
+        // that happen to be adjacent purely by coincidence (the clock wrapping back around to
+        // roughly the same hour) and get wrongly glued into one window spanning most of the day -
+        // which is exactly what made a single merged display window look like it was discharging
+        // far more than an asset's SOC could possibly supply in that span. Period index has no
+        // such ambiguity, since it's a plain offset from "now", not a wall-clock reading.
+        private List<IoT.Services.ChessStatus> MergeSequentialWindows(
+            List<(IoT.Services.ChessStatus Window, Int32 StartPeriod, Int32 EndPeriod)> windows, Double periodHours, Double anchorHour)
         {
             List<IoT.Services.ChessStatus> merged = new List<IoT.Services.ChessStatus>();
-            foreach (var group in windows.GroupBy(w => w.status))
+            foreach (var group in windows.GroupBy(w => w.Window.status))
             {
-                List<IoT.Services.ChessStatus> sorted = group.OrderBy(w => ParseMinutes(w.starttime)).ToList();
+                var sorted = group.OrderBy(w => w.StartPeriod).ToList();
                 IoT.Services.ChessStatus current = null;
-                Int32 currentEndMinutes = 0;
+                Int32 currentStartPeriod = 0, currentEndPeriod = 0;
                 Double currentWh = 0;
-                foreach (IoT.Services.ChessStatus w in sorted)
+                foreach (var w in sorted)
                 {
-                    Int32 startMinutes = ParseMinutes(w.starttime);
-                    Int32 endMinutes = ParseMinutes(w.endtime);
-                    Double wh = Double.Parse(w.capacity);
-                    if (current != null && startMinutes <= currentEndMinutes)
+                    Double wh = Double.Parse(w.Window.capacity);
+                    if (current != null && w.StartPeriod <= currentEndPeriod + 1)
                     {
-                        currentEndMinutes = Math.Max(currentEndMinutes, endMinutes);
+                        currentEndPeriod = Math.Max(currentEndPeriod, w.EndPeriod);
                         currentWh += wh;
-                        current.endtime = FormatHour(currentEndMinutes / 60.0);
+                        (Double startHour, Double endHour) = ComputeWindowHours(currentStartPeriod, currentEndPeriod, periodHours, anchorHour);
+                        current.starttime = FormatHour(startHour);
+                        current.endtime = FormatHour(endHour);
                         current.capacity = currentWh.ToString();
                         current.capacityEnd = currentWh;
                     }
                     else
                     {
                         if (current != null) merged.Add(current);
-                        current = w;
-                        currentEndMinutes = endMinutes;
+                        current = w.Window;
+                        currentStartPeriod = w.StartPeriod;
+                        currentEndPeriod = w.EndPeriod;
                         currentWh = wh;
                     }
                 }
