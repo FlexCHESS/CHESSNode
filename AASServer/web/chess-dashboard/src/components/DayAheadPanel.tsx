@@ -396,12 +396,36 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
       for (const w of schedule.status) {
         const startPeriod = Math.round(hoursSinceAnchor(w.starttime, resultAnchorHour) / periodHours);
         const endPeriodExclusive = Math.round(hoursSinceAnchor(w.endtime, resultAnchorHour) / periodHours);
-        const count = Math.max(1, endPeriodExclusive - startPeriod);
         const wh = Number(w.capacity) || 0;
-        const perPeriodWh = wh / count;
-        const sign = w.status.toLowerCase().includes("discharge") ? 1 : -1;
-        for (let t = startPeriod; t < endPeriodExclusive && t < periods; t++) {
-          if (t >= 0) deltaWh[t] += perPeriodWh * sign;
+        // Discharge and curtailment both reduce grid import while active - discharge by
+        // supplying energy, curtailment by cutting the asset's own demand - so removing either
+        // means MORE import is needed (sign +1). Only charge increases import while active, so
+        // removing it means LESS import is needed (sign -1). Check "charge" first since
+        // "ForceDischarge" also contains "charge" as a substring.
+        const statusLower = w.status.toLowerCase();
+        const sign = statusLower.includes("charge") && !statusLower.includes("discharge") ? -1 : 1;
+        // A window whose end wraps back before its start (the legacy wrap-around
+        // representation for a window crossing midnight, or the full-horizon "ends one minute
+        // before its own start" convention) actually spans two disjoint ranges -
+        // [startPeriod, periods) and [0, endPeriodExclusive) - not a single contiguous one. A
+        // naive single-range loop's condition is false immediately whenever
+        // endPeriodExclusive <= startPeriod, silently contributing nothing for that window -
+        // which, since wrapping windows are common, made every exclusion look like a no-op
+        // regardless of which or how many assets were selected. Split into both ranges instead,
+        // apportioning Wh across them by period count.
+        const ranges =
+          endPeriodExclusive > startPeriod
+            ? [[startPeriod, endPeriodExclusive]]
+            : [
+                [startPeriod, periods],
+                [0, Math.max(0, endPeriodExclusive)],
+              ];
+        const totalCount = ranges.reduce((sum, [s, e]) => sum + Math.max(0, e - s), 0) || 1;
+        const perPeriodWh = wh / totalCount;
+        for (const [s, e] of ranges) {
+          for (let t = Math.max(0, s); t < e && t < periods; t++) {
+            deltaWh[t] += perPeriodWh * sign;
+          }
         }
       }
     }
