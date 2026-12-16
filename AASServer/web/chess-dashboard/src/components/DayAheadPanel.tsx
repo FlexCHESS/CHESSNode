@@ -908,6 +908,15 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
                 {(result.unservedEnergy / 1000).toFixed(2)} kWh
               </span>
             </div>
+            <div
+              className="stat-tile"
+              title="Energy discharged that the allocator could not recharge within the day - with 'Balance charge/discharge per asset' off, this is a fleet-wide shortfall; with it on, each asset is individually capped to avoid this, so it should stay at zero."
+            >
+              <span className="label">Unreplenished discharge</span>
+              <span className="value" style={{ color: result.unreplenishedEnergy > 0 ? "var(--status-critical)" : undefined }}>
+                {(result.unreplenishedEnergy / 1000).toFixed(2)} kWh
+              </span>
+            </div>
           </div>
 
           <div className="card">

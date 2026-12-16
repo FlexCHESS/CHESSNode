@@ -389,6 +389,14 @@ function runAllocationPass(
     }
   }
 
+  // Non-balanced: a single shared pool - any charge resource may repay any asset's discharge.
+  // Balanced: one pool per asset, seeded with exactly what that asset used above, so its own
+  // charge resources can only ever recharge its own discharge. Each asset's own total (day-long)
+  // recharge is already bounded to its own total discharge here - that's the real physical
+  // constraint, so there is no separate chronological "charge can't happen before its own
+  // discharge that same day" check: plenty of real templates (e.g. a battery that charges
+  // overnight then discharges at the morning and evening peaks) legitimately charge before they
+  // discharge, and a per-period ordering check would zero those out entirely.
   const remainingToReplenishByAsset = new Map<string, number>();
   if (balanced) {
     for (const r of dischargeResources) remainingToReplenishByAsset.set(r.chessId, (remainingToReplenishByAsset.get(r.chessId) ?? 0) + r.used);
@@ -397,73 +405,60 @@ function runAllocationPass(
     ? Array.from(remainingToReplenishByAsset.values()).reduce((sum, v) => sum + v, 0)
     : dischargeResources.reduce((sum, r) => sum + r.used, 0);
 
-  // Groups resources for the temporal ordering check below: per-asset when balanced (each asset's
-  // own charge must not run ahead of its own discharge), or a single shared "" bucket when not (the
-  // whole fleet's collective charge must not run ahead of the fleet's collective discharge) - same
-  // physical constraint either way, just pooled at a different granularity.
-  const groupKey = (r: DemoFlexResource) => (balanced ? r.chessId : "");
-
-  // Per-group, per-period discharge Wh from the shave phase above (fixed - phase 1 ran
-  // chronologically, and in balanced mode already bounded each discharge by that asset's remaining
-  // soc-like balance cap, so this is a valid "starts full, discharges down" trajectory on its own)
-  // and the charge Wh committed so far in this phase (grows as the loop below commits charges, in
-  // cheapest-tariff order rather than chronological order). Used to keep cumulative charge from
-  // ever running ahead of cumulative discharge at any period - not just by the end of the day -
-  // which is what "can't charge more than the available capacity before a discharge" requires.
-  const dischargeByPeriod = new Map<string, number[]>();
-  for (const r of dischargeResources) {
-    const key = groupKey(r);
-    if (!dischargeByPeriod.has(key)) dischargeByPeriod.set(key, new Array<number>(periods).fill(0));
-    const arr = dischargeByPeriod.get(key)!;
-    for (const a of r.allocations) arr[a.period] += a.wh;
-  }
-  const chargeByPeriod = new Map<string, number[]>();
-
   const cheapestPeriodsFirst = Array.from({ length: periods }, (_, t) => t)
     .filter((t) => demand[t] < limit)
     .sort((a, b) => tariff[a] - tariff[b]);
 
   for (const t of cheapestPeriodsFirst) {
-    if (toReplenish <= 0) break;
+    // Unbalanced has one shared target for the whole fleet, so once it's met there's nothing left
+    // for anyone to do. Balanced still needs to visit every period even once every tracked asset's
+    // own target is met, in case a charge-only asset (pass 2 below) has leftover capacity worth
+    // using.
+    if (!balanced && toReplenish <= 0) break;
     let headroomWh = (limit - demand[t]) * periodHours - chargedThisPeriod[t];
+
+    // Pass 1: resources actually repaying a tracked balanced asset's own discharge (or, when
+    // unbalanced, any charge resource against the single shared pool) - capped by that asset's (or
+    // the fleet's) own remaining target, so a charge-only asset in pass 2 can never crowd out an
+    // asset that's still trying to recharge what it discharged.
     for (const r of chargeResources) {
       if (toReplenish <= 0 || headroomWh <= 0) break;
       if (r.remaining <= 0) continue;
-      // A charge-only asset (no discharge resources of its own at all) never appears in
-      // remainingToReplenishByAsset, since that's built from dischargeResources - rather than
-      // block its charge capacity entirely for having nothing of its own to repay, let it draw
-      // from the shared leftover pool like it would unbalanced.
-      const assetCap = balanced ? remainingToReplenishByAsset.get(r.chessId) ?? toReplenish : toReplenish;
-      let use = Math.min(headroomWh, r.remaining, toReplenish, assetCap, powerHeadroomWh(r, t, periodHours));
-      if (use > 0) {
-        const key = groupKey(r);
-        const groupDischarge = dischargeByPeriod.get(key) ?? new Array<number>(periods).fill(0);
-        if (!chargeByPeriod.has(key)) chargeByPeriod.set(key, new Array<number>(periods).fill(0));
-        const groupCharge = chargeByPeriod.get(key)!;
-        let cumDischarge = 0;
-        let cumChargeExisting = 0;
-        for (let tt = 0; tt < periods; tt++) {
-          cumDischarge += groupDischarge[tt];
-          cumChargeExisting += groupCharge[tt];
-          if (tt >= t) {
-            const slack = cumDischarge - (cumChargeExisting + use);
-            if (slack < 0) use += slack;
-          }
-        }
-        use = Math.max(0, use);
-      }
+      if (balanced && !remainingToReplenishByAsset.has(r.chessId)) continue; // handled in pass 2
+      const assetCap = balanced ? remainingToReplenishByAsset.get(r.chessId)! : toReplenish;
+      const use = Math.min(headroomWh, r.remaining, toReplenish, assetCap, powerHeadroomWh(r, t, periodHours));
       if (use <= 0) continue;
       r.remaining -= use;
       r.used += use;
       r.allocations.push({ period: t, wh: use });
       headroomWh -= use;
       toReplenish -= use;
-      if (balanced) remainingToReplenishByAsset.set(r.chessId, (remainingToReplenishByAsset.get(r.chessId) ?? 0) - use);
-      chargeByPeriod.get(groupKey(r))![t] += use;
+      if (balanced) remainingToReplenishByAsset.set(r.chessId, remainingToReplenishByAsset.get(r.chessId)! - use);
       chargedThisPeriod[t] += use;
       gridImport[t] += use;
       totalCost += use * r.costPerWh;
       totalCost += (tariff[t] / 1000) * use;
+    }
+
+    // Pass 2 (balanced only): charge-only assets - nothing of their own to repay, so let them use
+    // whatever headroom the tracked assets above didn't need, same as they'd use unbalanced,
+    // without competing against (or counting against) anyone else's recharge target.
+    if (balanced) {
+      for (const r of chargeResources) {
+        if (headroomWh <= 0) break;
+        if (r.remaining <= 0) continue;
+        if (remainingToReplenishByAsset.has(r.chessId)) continue; // handled in pass 1
+        const use = Math.min(headroomWh, r.remaining, powerHeadroomWh(r, t, periodHours));
+        if (use <= 0) continue;
+        r.remaining -= use;
+        r.used += use;
+        r.allocations.push({ period: t, wh: use });
+        headroomWh -= use;
+        chargedThisPeriod[t] += use;
+        gridImport[t] += use;
+        totalCost += use * r.costPerWh;
+        totalCost += (tariff[t] / 1000) * use;
+      }
     }
   }
 

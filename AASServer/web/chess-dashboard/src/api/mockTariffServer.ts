@@ -13,23 +13,23 @@ import { TariffInteroperabilityApiError } from "./tariffInteroperability";
 
 const MOCK_TARIFF_ID = "mock-day-ahead-tracker";
 
-// `windowStart` is when the rolling 24h window begins (see fetchMockTariffDetail) - `hour` is
-// still computed relative to that window's own start (not wall-clock midnight), since the
-// illustrative morning/evening peak shape only needs a plausible 24h cycle, not real time-of-day
-// alignment.
+// `windowStart` is when the rolling 24h window begins (see fetchMockTariffDetail) - `hour` below
+// is each slot's actual UTC wall-clock hour (not elapsed time since windowStart), so the morning
+// and evening peaks always land around 09:00/17:00 UTC regardless of what time the window happens
+// to start, same as a real time-of-use tariff would - not wherever "8h/18h from now" lands.
 function syntheticHalfHourlyRates(windowStart: Date): { valid_from: string; valid_to: string; unit_price: number }[] {
   const rates: { valid_from: string; valid_to: string; unit_price: number }[] = [];
   for (let slot = 0; slot < 48; slot++) {
-    const hour = slot / 2;
+    const from = new Date(windowStart.getTime() + slot * 30 * 60 * 1000);
+    const hour = from.getUTCHours() + from.getUTCMinutes() / 60;
     // Base rate with morning and evening demand peaks, same illustrative shape as
     // the demand curves in ../lib/dayAheadPresets.ts, loosely modelling a cost-reflective
     // dynamic tariff without claiming to be any real supplier's pricing.
     const base = 0.14;
-    const morningPeak = 0.08 * Math.exp(-((hour - 8) ** 2) / 8);
-    const eveningPeak = 0.18 * Math.exp(-((hour - 18) ** 2) / 6);
+    const morningPeak = 0.08 * Math.exp(-((hour - 9) ** 2) / 8);
+    const eveningPeak = 0.18 * Math.exp(-((hour - 17) ** 2) / 6);
     const unitPrice = Math.round((base + morningPeak + eveningPeak) * 10000) / 10000;
 
-    const from = new Date(windowStart.getTime() + slot * 30 * 60 * 1000);
     const to = new Date(from.getTime() + 30 * 60 * 1000);
     rates.push({ valid_from: from.toISOString(), valid_to: to.toISOString(), unit_price: unitPrice });
   }

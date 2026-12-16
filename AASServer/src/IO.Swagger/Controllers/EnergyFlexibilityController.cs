@@ -130,8 +130,7 @@ namespace IO.Swagger.Controllers
         [SwaggerResponse(statusCode: 200, type: typeof(DayAheadResult), description: "Successfully computed the day-ahead schedule")]
         public virtual IActionResult runDayAheadFlexibilityPost([FromBody] FlexibilityDayAheadRequest body, [FromHeader] String Authorization)
         {
-            if (Authorization != null)
-                authToken = Authorization;
+
 
             if (body == null)
                 return BadRequest();
@@ -436,8 +435,6 @@ namespace IO.Swagger.Controllers
         [SwaggerResponse(statusCode: 200, description: "The supplied day-ahead result, expressed as an EFDM flexibleLoadMeasuresPackage")]
         public virtual IActionResult runDayAheadFlexibilityMeasuresPost([FromBody] FlexibleLoadMeasuresRequest body, [FromHeader] String Authorization)
         {
-            if (Authorization != null)
-                authToken = Authorization;
 
             if (body == null || body.Result == null)
                 return BadRequest();

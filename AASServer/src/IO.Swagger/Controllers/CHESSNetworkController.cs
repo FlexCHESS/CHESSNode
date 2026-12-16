@@ -1,6 +1,27 @@
 /*
-*   FlexCHESS - CHESS node - CHESS network core API 
+*   FlexCHESS - CHESS node - CHESS network core API
 *   tim@toshiba-bril.com
+*
+*   CHESSNetworkController exposes the CHESS node's core HTTP API, backed by an Azure Digital
+*   Twins instance that models each registered CHESS asset (battery, EV charger, heat pump, etc.):
+*     - /register            - register/deregister a CHESS node's assets against the DT
+*     - /capability/{id}      - read/write an asset's AAS submodel capability metadata on its twin
+*     - /status, /status/{id} - read/write an asset's CHESS flexibility windows (its EMS-sourced
+*                               charge/discharge/curtail templates, each with a cost, a capacity
+*                               and a validity window)
+*     - /current              - proxies the EMS adapter's live status (including current SOC) from
+*                               aasserver, used as the "now" snapshot the day-ahead endpoint below
+*                               anchors its first period to
+*     - /run                  - runs the optimiser over a set of OptimiserIn requests and
+*                               aggregates the result into cost/carbon KPIs
+*     - /run/dayahead         - computes a 24h (rolling, anchored to now rather than midnight)
+*                               shave-then-replenish-then-curtail schedule across the fleet's
+*                               discharge/charge/curtailment resources (see AllocateDayAhead /
+*                               RunAllocationPass / FlexResource below), honouring each asset's
+*                               current SOC as a one-off cap on period 0 only - every later period
+*                               is governed by its full nameplate capacity, since by then the
+*                               asset's SOC is whatever this same schedule produces - then
+*                               dispatches the result via the EMS adapter
 */
 
 using IO.Swagger.Attributes;
@@ -60,8 +81,7 @@ namespace IO.Swagger.Controllers
     public partial class CHESSNetworkController : Controller
     {
 
-        // CHESS registration object
-        protected static String authToken = "";
+
         // DT Data
         public class DTData
         {
@@ -1146,9 +1166,6 @@ namespace IO.Swagger.Controllers
         public virtual IActionResult currentPost([FromBody]CHESSStatus body, [FromHeader] String Authorization)
         {
 
-            // Update the stored token
-            if (Authorization != null)
-                authToken = Authorization;
 
             if (body == null) return BadRequest();
 
@@ -1186,9 +1203,6 @@ namespace IO.Swagger.Controllers
         public virtual IActionResult currentGet([FromQuery] String location, [FromQuery] String recurrence, [FromQuery] String service, [FromHeader] String Authorization)
         {
 
-            // Update the stored token
-            if (Authorization != null)
-                authToken = Authorization;
 
 
             if (Authorization == null)
@@ -1200,7 +1214,7 @@ namespace IO.Swagger.Controllers
 
             // now get latest status values from AAS server
 
-            string result = Get("http://aasserver.default.svc/status", authToken);
+            string result = Get("http://aasserver.default.svc/status", Authorization);
 
             CHESSStatus[] currentStates = JsonConvert.DeserializeObject<CHESSStatus[]>(result);
 
@@ -1350,6 +1364,16 @@ namespace IO.Swagger.Controllers
             public Double CostPerWh;
             public Double Used;
             public Double PowerMax;
+            public Double Available;
+            // Hard cap on how much of this resource can be used in period 0 ("now") specifically -
+            // derived from the asset's current SOC, since that's genuinely all that's physically
+            // there/free to use right this moment. Every period after that is governed only by
+            // Remaining/Capacity (the asset's full nameplate capacity): by the time period 1 comes
+            // around the asset may already have charged or discharged earlier in the plan, so its
+            // SOC at that point is whatever the schedule itself produces, not the SOC it started
+            // the day with. PositiveInfinity (the default) means "not SOC-constrained" - e.g. for
+            // EFDM-sourced or curtailment resources, which never got an initial SOC reading.
+            public Double InitialWh = Double.PositiveInfinity;
             // Period range (inclusive) within which this resource may be allocated - defaults to
             // the whole horizon. Used by the EFDM-sourced day-ahead endpoint to honour a Flexible
             // Load's validity window; unused (i.e. always the full horizon) for EMS-sourced resources.
@@ -1391,6 +1415,7 @@ namespace IO.Swagger.Controllers
                 starttime = FormatHour(startHour),
                 endtime = FormatHour(endHour),
                 capacity = wh.ToString(),
+                capacityMax = template.capacityMax,
                 recurrence = recurrence,
                 priority = template.priority,
                 efficiency = template.efficiency,
@@ -1555,6 +1580,19 @@ namespace IO.Swagger.Controllers
             // mutually exclusive per period.
             Boolean[] dischargedThisPeriod = new Boolean[periods];
 
+            // Period 0 ("now") is additionally capped by each resource's own InitialWh (the
+            // asset's actual SOC right now) - every later period is governed only by
+            // Remaining/Capacity (full nameplate capacity), since by then the asset's SOC is
+            // whatever this schedule itself produces, not what it started the day with. A local
+            // working copy (keyed by instance, not ChessId - a single asset legitimately has its
+            // own separate charge and discharge resources, each with their own independent
+            // period-0 allowance) so repeated calls across the balancing loop above don't need the
+            // caller to reset FlexResource.InitialWh itself in between.
+            Dictionary<FlexResource, Double> remainingInitialWh = dischargeResources.Concat(chargeResources)
+                .ToDictionary(r => r, r => r.InitialWh);
+            Double InitialHeadroomWh(FlexResource r, Int32 t) => t == 0 ? remainingInitialWh[r] : Double.PositiveInfinity;
+            void CommitInitialWh(FlexResource r, Int32 t, Double use) { if (t == 0) remainingInitialWh[r] -= use; }
+
             for (Int32 t = 0; t < periods; t++)
             {
                 Double baselineWh = demand[t] * periodHours;
@@ -1569,6 +1607,7 @@ namespace IO.Swagger.Controllers
                     if (r.Remaining <= 0 || t < r.EligibleStart || t > r.EligibleEnd) continue;
                     Double use = Math.Min(deficitWh, r.Remaining);
                     use = Math.Min(use, PowerHeadroomWh(r, t, periodHours));
+                    use = Math.Min(use, InitialHeadroomWh(r, t));
                     if (use <= 0) continue;
                     if (balanced)
                     {
@@ -1579,6 +1618,7 @@ namespace IO.Swagger.Controllers
                     r.Remaining -= use;
                     r.Used += use;
                     r.Allocations.Add((t, use));
+                    CommitInitialWh(r, t, use);
                     deficitWh -= use;
                     servedWh += use;
                     totalCost += use * r.CostPerWh;
@@ -1610,6 +1650,7 @@ namespace IO.Swagger.Controllers
                     if (r.CostPerWh >= tariff[t] / 1000.0) break;
                     Double use = Math.Min(gridImport[t], r.Remaining);
                     use = Math.Min(use, PowerHeadroomWh(r, t, periodHours));
+                    use = Math.Min(use, InitialHeadroomWh(r, t));
                     if (use <= 0) continue;
                     if (balanced)
                     {
@@ -1620,6 +1661,7 @@ namespace IO.Swagger.Controllers
                     r.Remaining -= use;
                     r.Used += use;
                     r.Allocations.Add((t, use));
+                    CommitInitialWh(r, t, use);
                     gridImport[t] -= use;
                     totalCost -= tariff[t] / 1000.0 * use;
                     totalCost += use * r.CostPerWh;
@@ -1630,35 +1672,17 @@ namespace IO.Swagger.Controllers
 
             // Non-balanced: a single shared pool - any charge resource may repay any asset's
             // discharge. Balanced: one pool per asset, seeded with exactly what that asset used
-            // above, so its own charge resources can only ever recharge its own discharge.
+            // above, so its own charge resources can only ever recharge its own discharge. Each
+            // asset's own total (day-long) recharge is already bounded to its own total discharge
+            // by remainingToReplenishByAsset below - that's the real physical constraint, so there
+            // is no separate chronological "charge can't happen before its own discharge that same
+            // day" check: plenty of real templates (e.g. a battery that charges overnight then
+            // discharges at the morning and evening peaks) legitimately charge before they
+            // discharge, and a per-period ordering check would zero those out entirely.
             Dictionary<String, Double> remainingToReplenishByAsset = balanced
                 ? dischargeResources.GroupBy(r => r.ChessId ?? "").ToDictionary(g => g.Key, g => g.Sum(r => r.Used))
                 : null;
             Double toReplenish = balanced ? remainingToReplenishByAsset.Values.Sum() : dischargeResources.Sum(r => r.Used);
-
-            // Groups resources for the temporal ordering check below: per-asset when balanced (each
-            // asset's own charge must not run ahead of its own discharge), or a single shared ""
-            // bucket when not (the whole fleet's collective charge must not run ahead of the
-            // fleet's collective discharge) - same physical constraint either way, just pooled at a
-            // different granularity.
-            String GroupKey(FlexResource r) => balanced ? (r.ChessId ?? "") : "";
-
-            // Per-group, per-period discharge Wh from the shave phase above (fixed - phase 1 ran
-            // chronologically, and in balanced mode already bounded each discharge by that asset's
-            // remaining soc-like balance cap, so this is a valid "starts full, discharges down"
-            // trajectory on its own) and the charge Wh committed so far in this phase (grows as the
-            // loop below commits charges, in cheapest-tariff order rather than chronological
-            // order). Used to keep cumulative charge from ever running ahead of cumulative
-            // discharge at any period - not just by the end of the day - which is what "can't
-            // charge more than the available capacity before a discharge" actually requires.
-            Dictionary<String, Double[]> dischargeByPeriod = new Dictionary<String, Double[]>();
-            foreach (FlexResource r in dischargeResources)
-            {
-                String key = GroupKey(r);
-                if (!dischargeByPeriod.TryGetValue(key, out Double[] arr)) dischargeByPeriod[key] = arr = new Double[periods];
-                foreach (var (Period, Wh) in r.Allocations) arr[Period] += Wh;
-            }
-            Dictionary<String, Double[]> chargeByPeriod = new Dictionary<String, Double[]>();
 
             IEnumerable<Int32> cheapestPeriodsFirst = Enumerable.Range(0, periods)
                 .Where(t => demand[t] < limit && !dischargedThisPeriod[t])
@@ -1666,58 +1690,62 @@ namespace IO.Swagger.Controllers
 
             foreach (Int32 t in cheapestPeriodsFirst)
             {
-                if (toReplenish <= 0) break;
+                // Unbalanced has one shared target for the whole fleet, so once it's met there's
+                // nothing left for anyone to do. Balanced still needs to visit every period even
+                // once every tracked asset's own target is met, in case a charge-only asset (pass
+                // 2 below) has leftover capacity worth using.
+                if (!balanced && toReplenish <= 0) break;
                 Double headroomWh = (limit - demand[t]) * periodHours - chargedThisPeriod[t];
+
+                // Pass 1: resources actually repaying a tracked balanced asset's own discharge (or,
+                // when unbalanced, any charge resource against the single shared pool) - capped by
+                // that asset's (or the fleet's) own remaining target, so a charge-only asset in
+                // pass 2 can never crowd out an asset that's still trying to recharge what it
+                // discharged.
                 foreach (FlexResource r in chargeResources)
                 {
                     if (toReplenish <= 0 || headroomWh <= 0) break;
                     if (r.Remaining <= 0 || t < r.EligibleStart || t > r.EligibleEnd) continue;
-                    // A charge-only asset (no discharge resources of its own at all) never appears
-                    // in remainingToReplenishByAsset, since that's built from dischargeResources -
-                    // rather than block its charge capacity entirely for having nothing of its own
-                    // to repay, let it draw from the shared leftover pool like it would unbalanced.
-                    Double assetCap = balanced
-                        ? (remainingToReplenishByAsset.TryGetValue(r.ChessId ?? "", out Double rem) ? rem : toReplenish)
-                        : toReplenish;
-                    Double use = new[] { headroomWh, r.Remaining, toReplenish, assetCap, PowerHeadroomWh(r, t, periodHours) }.Min();
-                    if (use > 0)
-                    {
-                        String key = GroupKey(r);
-                        if (!dischargeByPeriod.TryGetValue(key, out Double[] groupDischarge)) groupDischarge = new Double[periods];
-                        if (!chargeByPeriod.TryGetValue(key, out Double[] groupCharge)) chargeByPeriod[key] = groupCharge = new Double[periods];
-                        Double cumDischarge = 0, cumChargeExisting = 0;
-                        for (Int32 tt = 0; tt < periods; tt++)
-                        {
-                            cumDischarge += groupDischarge[tt];
-                            cumChargeExisting += groupCharge[tt];
-                            if (tt >= t)
-                            {
-                                Double slack = cumDischarge - (cumChargeExisting + use);
-                                if (slack < 0) use += slack;
-                            }
-                        }
-                        use = Math.Max(0, use);
-                    }
+                    if (balanced && !remainingToReplenishByAsset.ContainsKey(r.ChessId ?? "")) continue; // handled in pass 2
+                    Double assetCap = balanced ? remainingToReplenishByAsset[r.ChessId ?? ""] : toReplenish;
+                    Double use = new[] { headroomWh, r.Remaining, toReplenish, assetCap, PowerHeadroomWh(r, t, periodHours), InitialHeadroomWh(r, t) }.Min();
                     if (use <= 0) continue;
                     r.Remaining -= use;
                     r.Used += use;
                     r.Allocations.Add((t, use));
+                    CommitInitialWh(r, t, use);
                     headroomWh -= use;
                     toReplenish -= use;
-                    if (balanced)
-                    {
-                        // Indexer-set on a missing key is fine (just adds it), but `dict[key] -=
-                        // use` also reads via the indexer first, which throws if the key isn't
-                        // already present - true for a charge-only asset using the shared-pool
-                        // fallback above, since it was never seeded into this dictionary.
-                        Double existingReplenish = remainingToReplenishByAsset.TryGetValue(r.ChessId ?? "", out Double rv) ? rv : 0;
-                        remainingToReplenishByAsset[r.ChessId ?? ""] = existingReplenish - use;
-                    }
-                    chargeByPeriod[GroupKey(r)][t] += use;
+                    if (balanced) remainingToReplenishByAsset[r.ChessId ?? ""] -= use;
                     chargedThisPeriod[t] += use;
                     gridImport[t] += use;
                     totalCost += use * r.CostPerWh;
                     totalCost += tariff[t] / 1000.0 * use;
+                }
+
+                // Pass 2 (balanced only): charge-only assets - nothing of their own to repay, so
+                // let them use whatever headroom the tracked assets above didn't need, same as
+                // they'd use unbalanced, without competing against (or counting against) anyone
+                // else's recharge target.
+                if (balanced)
+                {
+                    foreach (FlexResource r in chargeResources)
+                    {
+                        if (headroomWh <= 0) break;
+                        if (r.Remaining <= 0 || t < r.EligibleStart || t > r.EligibleEnd) continue;
+                        if (remainingToReplenishByAsset.ContainsKey(r.ChessId ?? "")) continue; // handled in pass 1
+                        Double use = new[] { headroomWh, r.Remaining, PowerHeadroomWh(r, t, periodHours), InitialHeadroomWh(r, t) }.Min();
+                        if (use <= 0) continue;
+                        r.Remaining -= use;
+                        r.Used += use;
+                        r.Allocations.Add((t, use));
+                        CommitInitialWh(r, t, use);
+                        headroomWh -= use;
+                        chargedThisPeriod[t] += use;
+                        gridImport[t] += use;
+                        totalCost += use * r.CostPerWh;
+                        totalCost += tariff[t] / 1000.0 * use;
+                    }
                 }
             }
 
@@ -1853,6 +1881,7 @@ namespace IO.Swagger.Controllers
             }
         }
 
+
         /// <summary>
         /// Compute a day-ahead schedule that keeps predicted grid import at or below a maximum
         /// power limit while minimising predicted cost, then dispatch it via the EMS adapter
@@ -1885,8 +1914,6 @@ namespace IO.Swagger.Controllers
         public virtual IActionResult runDayAheadPost([FromBody] DayAheadRequest body, [FromHeader] String Authorization)
         {
 
-            if (Authorization != null)
-                authToken = Authorization;
 
             if (body == null)
                 return BadRequest();
@@ -1952,42 +1979,7 @@ namespace IO.Swagger.Controllers
                 (body.UnavailableChessIds ?? Array.Empty<String>()).Where(id => id != null),
                 StringComparer.OrdinalIgnoreCase);
 
-            Double nowHourUtc = DateTime.UtcNow.TimeOfDay.TotalHours;
-
-            // Lower is "more recent": a currently-active window always beats one that isn't (the
-            // -24 bias guarantees that), and among two windows in the same active/inactive state,
-            // whichever started fewer hours ago (wrapping through midnight, since these are daily
-            // templates) wins.
-            Double Recency(IoT.Services.ChessStatus e)
-            {
-                Double start = ParseHourOfDay(e.starttime);
-                Double end = ParseHourOfDay(e.endtime);
-                Boolean active = end > start ? (nowHourUtc >= start && nowHourUtc < end) : (nowHourUtc >= start || nowHourUtc < end);
-                Double hoursSinceStart = (nowHourUtc - start + 24) % 24;
-                return active ? hoursSinceStart - 24 : hoursSinceStart;
-            }
-
-            Dictionary<(String Direction, String ChessId), IoT.Services.ChessStatus> latestEntryByAssetDirection =
-                new Dictionary<(String, String), IoT.Services.ChessStatus>();
-
-            foreach (CHESSStatus chess in css)
-            {
-                if (chess.status == null || unavailableChessIds.Contains(chess.id)) continue;
-                foreach (IoT.Services.ChessStatus entry in chess.status)
-                {
-                    if (entry.priority >= 10 || entry.capacityMax <= 0) continue;
-                    String statusLower = entry.status?.ToLower() ?? "";
-                    String direction = statusLower.Contains("curtail") ? "curtail"
-                        : statusLower.Contains("discharge") ? "discharge" : "charge";
-                    var key = (direction, chess.id);
-                    // "previousEntryFound" is whatever's already on record for this asset+direction
-                    // - entry replaces it only if entry is the more recent/relevant of the two.
-                    if (!latestEntryByAssetDirection.TryGetValue(key, out IoT.Services.ChessStatus previousEntryFound)
-                        || Recency(entry) < Recency(previousEntryFound))
-                        latestEntryByAssetDirection[key] = entry;
-                }
-            }
-
+     
             List<FlexResource> dischargeResources = new List<FlexResource>();
             List<FlexResource> chargeResources = new List<FlexResource>();
             // Curtailment (e.g. an EV charger slowing/pausing its own load) directly reduces
@@ -1996,43 +1988,66 @@ namespace IO.Swagger.Controllers
             // brought in as a last resort, after shave+replenish, for whatever's still unserved.
             List<FlexResource> curtailResources = new List<FlexResource>();
 
-            foreach (var kv in latestEntryByAssetDirection)
+
+            foreach (CHESSStatus chess in css)
             {
-                String direction = kv.Key.Direction;
-                IoT.Services.ChessStatus entry = kv.Value;
-
-                // If this window is currently part way through (its own [starttime, endtime] has
-                // already started but not yet ended, in UTC), only what's left of it from now
-                // until its end is actually still available - not the full window capacity, most
-                // of which this asset may already have committed/drawn against since the window
-                // began.
-                Double nominalWh = Double.Parse(entry.capacity);
-                Double startHour = ParseHourOfDay(entry.starttime);
-                Double endHour = ParseHourOfDay(entry.endtime);
-                Boolean wraps = endHour <= startHour;
-                Boolean active = wraps ? (nowHourUtc >= startHour || nowHourUtc < endHour) : (nowHourUtc >= startHour && nowHourUtc < endHour);
-                Double availableWh = nominalWh;
-                if (active)
+                if (chess.status == null || unavailableChessIds.Contains(chess.id)) continue;
+                foreach (IoT.Services.ChessStatus entry in chess.status)
                 {
-                    Double spanHours = wraps ? (24 - startHour + endHour) : (endHour - startHour);
-                    Double elapsedHours = nowHourUtc >= startHour ? nowHourUtc - startHour : (24 - startHour) + nowHourUtc;
-                    Double remainingFraction = spanHours > 0 ? Math.Max(0, (spanHours - elapsedHours) / spanHours) : 1;
-                    availableWh = nominalWh * remainingFraction;
+  
+                    String direction = entry.status?.ToLower() ?? "";
+                    // Real CHESS status values are things like "ForceCharge"/"ForceDischarge", not
+                    // literally "charge"/"discharge" - check "discharge" first (it's also a
+                    // substring match for "charge") so a ForceDischarge window is never
+                    // misclassified as a charge resource just because its exact text isn't "discharge".
+                    Boolean isDischarge = direction.Contains("discharge");
+                    Boolean isCharge = !isDischarge && direction.Contains("charge");
+                    if (isDischarge || isCharge) {
+                        Double soc = Double.Parse(chess.currentStatus)/100;
+
+                        Console.WriteLine("Got a chess status " + chess.id + " " + soc);
+                        if (isCharge)
+                            soc = 1-soc;
+                        FlexResource r = new FlexResource
+                        {
+                            ChessId = chess.id,
+                            Entry = entry,
+                            Capacity = entry.capacityMax,
+                            Remaining = entry.capacityMax,
+                            Available = entry.capacityMax,
+                            InitialWh = entry.capacityMax * soc,
+                            CostPerWh = CostPerWh(entry),
+                            PowerMax = entry.powerMax,
+                            IsDischarge = isDischarge
+                        };
+                        if (isDischarge)
+                            dischargeResources.Add(r);
+                        else
+                            chargeResources.Add(r);
+
+                    }
+                    else
+                    {
+                        Double cap = Double.Parse(entry.capacity);
+
+                        if (cap > 0)
+                        {
+                            Console.WriteLine("Capacity " + cap);
+                            FlexResource r = new FlexResource
+                            {
+                                ChessId = chess.id,
+                                Entry = entry,
+                                Capacity = cap,
+                                Remaining = cap,
+                                Available = cap,
+                                CostPerWh = CostPerWh(entry),
+                                PowerMax = entry.powerMax,
+                                IsDischarge = true
+                            };
+                            curtailResources.Add(r);
+                        }
+                    }
                 }
-
-                FlexResource r = new FlexResource
-                {
-                    ChessId = kv.Key.ChessId,
-                    Entry = entry,
-                    Capacity = availableWh,
-                    Remaining = availableWh,
-                    CostPerWh = CostPerWh(entry),
-                    PowerMax = entry.powerMax,
-                    IsDischarge = direction == "discharge"
-                };
-                if (direction == "curtail") curtailResources.Add(r);
-                else if (direction == "discharge") dischargeResources.Add(r);
-                else chargeResources.Add(r);
             }
             dischargeResources = dischargeResources.OrderBy(r => r.CostPerWh).ToList();
             chargeResources = chargeResources.OrderBy(r => r.CostPerWh).ToList();
@@ -2057,10 +2072,10 @@ namespace IO.Swagger.Controllers
             // guarantees every available resource is actually considered.
             var allocation = AllocateDayAhead(body.Demand, body.Tariff, periodHours, limit, dischargeResources, chargeResources, curtailResources, body.BalanceAssets);
 
-            while (true)
+            while (false)
             {
                 
-               limit -= 5000;
+               limit -= 1000;
                 
                 // 3) Shave every period where forecast demand exceeds the limit using the cheapest
                 //    available discharge capacity first, then replenish the energy used during the
@@ -2068,25 +2083,25 @@ namespace IO.Swagger.Controllers
               
                 foreach (FlexResource fr in dischargeResources) 
                 {
-                    fr.Remaining = fr.Capacity;
+                    fr.Remaining = fr.Available;
                     fr.Used = 0;
                     fr.Allocations = new List<(Int32, Double)>();
                 }
                 foreach (FlexResource fr in chargeResources)  
                 {
-                    fr.Remaining = fr.Capacity;
+                    fr.Remaining = fr.Available;
                     fr.Used = 0;
                     fr.Allocations = new List<(Int32, Double)>();
                 }
                 foreach (FlexResource fr in curtailResources)  
                 {
-                    fr.Remaining = fr.Capacity;
+                    fr.Remaining = fr.Available;
                     fr.Used = 0;
                     fr.Allocations = new List<(Int32, Double)>();
                 }
                 var nextAllocation = AllocateDayAhead(body.Demand, body.Tariff, periodHours, limit, dischargeResources, chargeResources, curtailResources, body.BalanceAssets);
                 Console.WriteLine("Cost " + nextAllocation.TotalCost);
-                if (nextAllocation.TotalCost <= allocation.TotalCost && limit > 5000)
+                if (nextAllocation.TotalCost <= allocation.TotalCost &&  nextAllocation.Unserved.Sum() <= 0 && limit > 1000)
                 {
                     allocation = nextAllocation;
                     
@@ -2094,7 +2109,6 @@ namespace IO.Swagger.Controllers
                 
 
             }
-  
             // 4) Build the concrete per-CHESS schedule from the allocations above, merging
             //    consecutive periods allocated to the same resource into a single window.
             List<CHESSStatus> schedules = BuildSchedules(dischargeResources.Concat(chargeResources).Concat(curtailResources), periodHours, recurrence, anchorHour);
