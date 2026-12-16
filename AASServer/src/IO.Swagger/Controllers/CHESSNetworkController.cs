@@ -17,11 +17,15 @@
 *     - /run/dayahead         - computes a 24h (rolling, anchored to now rather than midnight)
 *                               shave-then-replenish-then-curtail schedule across the fleet's
 *                               discharge/charge/curtailment resources (see AllocateDayAhead /
-*                               RunAllocationPass / FlexResource below), honouring each asset's
-*                               current SOC as a one-off cap on period 0 only - every later period
-*                               is governed by its full nameplate capacity, since by then the
-*                               asset's SOC is whatever this same schedule produces - then
-*                               dispatches the result via the EMS adapter
+*                               RunAllocationPass / FlexResource below), tracking each SOC-reading
+*                               asset's own stored-energy trajectory across the whole day (seeded
+*                               from its real SOC right now) rather than treating its current SOC
+*                               as a single flat allowance for the day - so discharging is bounded
+*                               by whatever's actually stored at the time, charging is bounded by
+*                               whatever headroom is actually free at the time, and either one
+*                               recovers the asset's full nameplate capacity for the other once the
+*                               opposite action has happened - then dispatches the result via the
+*                               EMS adapter
 */
 
 using IO.Swagger.Attributes;
@@ -1365,14 +1369,16 @@ namespace IO.Swagger.Controllers
             public Double Used;
             public Double PowerMax;
             public Double Available;
-            // Hard cap on how much of this resource can be used in period 0 ("now") specifically -
-            // derived from the asset's current SOC, since that's genuinely all that's physically
-            // there/free to use right this moment. Every period after that is governed only by
-            // Remaining/Capacity (the asset's full nameplate capacity): by the time period 1 comes
-            // around the asset may already have charged or discharged earlier in the plan, so its
-            // SOC at that point is whatever the schedule itself produces, not the SOC it started
-            // the day with. PositiveInfinity (the default) means "not SOC-constrained" - e.g. for
-            // EFDM-sourced or curtailment resources, which never got an initial SOC reading.
+            // This resource's reading of the asset's SOC right now (period 0): the energy
+            // currently stored (for a discharge resource) or the current headroom (for a charge
+            // resource) - stored + headroom always equal the asset's own capacityMax. Used only to
+            // seed that asset's whole-day storage trajectory in RunAllocationPass (see
+            // storageByAsset there), not as a standing per-resource cap - the trajectory, not this
+            // field, is what actually bounds how much can be discharged/charged in any given
+            // period as the schedule charges and discharges the asset over the day.
+            // PositiveInfinity (the default) means "no SOC reading" - e.g. for EFDM-sourced or
+            // curtailment resources, which aren't physical energy storage with a SOC at all - and
+            // leaves that asset's resources untracked by the trajectory (see storageByAsset).
             public Double InitialWh = Double.PositiveInfinity;
             // Period range (inclusive) within which this resource may be allocated - defaults to
             // the whole horizon. Used by the EFDM-sourced day-ahead endpoint to honour a Flexible
@@ -1580,18 +1586,53 @@ namespace IO.Swagger.Controllers
             // mutually exclusive per period.
             Boolean[] dischargedThisPeriod = new Boolean[periods];
 
-            // Period 0 ("now") is additionally capped by each resource's own InitialWh (the
-            // asset's actual SOC right now) - every later period is governed only by
-            // Remaining/Capacity (full nameplate capacity), since by then the asset's SOC is
-            // whatever this schedule itself produces, not what it started the day with. A local
-            // working copy (keyed by instance, not ChessId - a single asset legitimately has its
-            // own separate charge and discharge resources, each with their own independent
-            // period-0 allowance) so repeated calls across the balancing loop above don't need the
-            // caller to reset FlexResource.InitialWh itself in between.
-            Dictionary<FlexResource, Double> remainingInitialWh = dischargeResources.Concat(chargeResources)
-                .ToDictionary(r => r, r => r.InitialWh);
-            Double InitialHeadroomWh(FlexResource r, Int32 t) => t == 0 ? remainingInitialWh[r] : Double.PositiveInfinity;
-            void CommitInitialWh(FlexResource r, Int32 t, Double use) { if (t == 0) remainingInitialWh[r] -= use; }
+            // Per-asset SOC trajectory: how much energy each SOC-tracked asset's battery holds at
+            // every period, starting from its real SOC right now (InitialWh, seeded below) and
+            // moving as this pass's own charge/discharge decisions draw it down or top it back up
+            // - bounded between empty (0) and that asset's own nameplate capacity at every single
+            // period, not just now. That's what makes "discharge now, recharge later, discharge
+            // again" a sequence of bounded swings around actual physical storage rather than one
+            // flat allowance for the whole day: discharging at period t draws the trajectory down
+            // from t to the end of the day (until a later charge tops it back up from whichever
+            // period that charge lands in onward), and charging does the mirror image. An asset
+            // with no SOC reading (InitialWh is PositiveInfinity on all its resources) is left out
+            // of this dictionary entirely, so its resources fall back to being governed only by
+            // Remaining/Capacity, same as a resource with no SOC concept at all (EFDM-sourced
+            // loads, curtailment).
+            Dictionary<String, Double[]> storageByAsset = new Dictionary<String, Double[]>();
+            Dictionary<String, Double> capacityByAsset = new Dictionary<String, Double>();
+            foreach (var assetGroup in dischargeResources.Concat(chargeResources).GroupBy(r => r.ChessId ?? ""))
+            {
+                FlexResource withSoc = assetGroup.FirstOrDefault(r => !Double.IsPositiveInfinity(r.InitialWh));
+                if (withSoc == null) continue;
+                Double initialStoredWh = withSoc.IsDischarge ? withSoc.InitialWh : withSoc.Capacity - withSoc.InitialWh;
+                storageByAsset[assetGroup.Key] = Enumerable.Repeat(initialStoredWh, periods).ToArray();
+                capacityByAsset[assetGroup.Key] = withSoc.Capacity;
+            }
+
+            // How much more this asset's trajectory can absorb discharging/charging at period t
+            // without, respectively, running empty or overflowing at t or at any later period that
+            // hasn't yet been topped back up/drawn back down in the opposite direction.
+            Double MaxDischargeWh(FlexResource r, Int32 t)
+            {
+                if (!storageByAsset.TryGetValue(r.ChessId ?? "", out Double[] trajectory)) return Double.PositiveInfinity;
+                Double min = Double.PositiveInfinity;
+                for (Int32 tt = t; tt < periods; tt++) min = Math.Min(min, trajectory[tt]);
+                return Math.Max(0, min);
+            }
+            Double MaxChargeWh(FlexResource r, Int32 t)
+            {
+                if (!storageByAsset.TryGetValue(r.ChessId ?? "", out Double[] trajectory)) return Double.PositiveInfinity;
+                Double max = Double.NegativeInfinity;
+                for (Int32 tt = t; tt < periods; tt++) max = Math.Max(max, trajectory[tt]);
+                return Math.Max(0, capacityByAsset[r.ChessId ?? ""] - max);
+            }
+            void ApplyToTrajectory(FlexResource r, Int32 t, Double use)
+            {
+                if (!storageByAsset.TryGetValue(r.ChessId ?? "", out Double[] trajectory)) return;
+                Double signedUse = r.IsDischarge ? -use : use;
+                for (Int32 tt = t; tt < periods; tt++) trajectory[tt] += signedUse;
+            }
 
             for (Int32 t = 0; t < periods; t++)
             {
@@ -1607,7 +1648,7 @@ namespace IO.Swagger.Controllers
                     if (r.Remaining <= 0 || t < r.EligibleStart || t > r.EligibleEnd) continue;
                     Double use = Math.Min(deficitWh, r.Remaining);
                     use = Math.Min(use, PowerHeadroomWh(r, t, periodHours));
-                    use = Math.Min(use, InitialHeadroomWh(r, t));
+                    use = Math.Min(use, MaxDischargeWh(r, t));
                     if (use <= 0) continue;
                     if (balanced)
                     {
@@ -1618,7 +1659,7 @@ namespace IO.Swagger.Controllers
                     r.Remaining -= use;
                     r.Used += use;
                     r.Allocations.Add((t, use));
-                    CommitInitialWh(r, t, use);
+                    ApplyToTrajectory(r, t, use);
                     deficitWh -= use;
                     servedWh += use;
                     totalCost += use * r.CostPerWh;
@@ -1650,7 +1691,7 @@ namespace IO.Swagger.Controllers
                     if (r.CostPerWh >= tariff[t] / 1000.0) break;
                     Double use = Math.Min(gridImport[t], r.Remaining);
                     use = Math.Min(use, PowerHeadroomWh(r, t, periodHours));
-                    use = Math.Min(use, InitialHeadroomWh(r, t));
+                    use = Math.Min(use, MaxDischargeWh(r, t));
                     if (use <= 0) continue;
                     if (balanced)
                     {
@@ -1661,7 +1702,7 @@ namespace IO.Swagger.Controllers
                     r.Remaining -= use;
                     r.Used += use;
                     r.Allocations.Add((t, use));
-                    CommitInitialWh(r, t, use);
+                    ApplyToTrajectory(r, t, use);
                     gridImport[t] -= use;
                     totalCost -= tariff[t] / 1000.0 * use;
                     totalCost += use * r.CostPerWh;
@@ -1708,12 +1749,12 @@ namespace IO.Swagger.Controllers
                     if (r.Remaining <= 0 || t < r.EligibleStart || t > r.EligibleEnd) continue;
                     if (balanced && !remainingToReplenishByAsset.ContainsKey(r.ChessId ?? "")) continue; // handled in pass 2
                     Double assetCap = balanced ? remainingToReplenishByAsset[r.ChessId ?? ""] : toReplenish;
-                    Double use = new[] { headroomWh, r.Remaining, toReplenish, assetCap, PowerHeadroomWh(r, t, periodHours), InitialHeadroomWh(r, t) }.Min();
+                    Double use = new[] { headroomWh, r.Remaining, toReplenish, assetCap, PowerHeadroomWh(r, t, periodHours), MaxChargeWh(r, t) }.Min();
                     if (use <= 0) continue;
                     r.Remaining -= use;
                     r.Used += use;
                     r.Allocations.Add((t, use));
-                    CommitInitialWh(r, t, use);
+                    ApplyToTrajectory(r, t, use);
                     headroomWh -= use;
                     toReplenish -= use;
                     if (balanced) remainingToReplenishByAsset[r.ChessId ?? ""] -= use;
@@ -1734,12 +1775,12 @@ namespace IO.Swagger.Controllers
                         if (headroomWh <= 0) break;
                         if (r.Remaining <= 0 || t < r.EligibleStart || t > r.EligibleEnd) continue;
                         if (remainingToReplenishByAsset.ContainsKey(r.ChessId ?? "")) continue; // handled in pass 1
-                        Double use = new[] { headroomWh, r.Remaining, PowerHeadroomWh(r, t, periodHours), InitialHeadroomWh(r, t) }.Min();
+                        Double use = new[] { headroomWh, r.Remaining, PowerHeadroomWh(r, t, periodHours), MaxChargeWh(r, t) }.Min();
                         if (use <= 0) continue;
                         r.Remaining -= use;
                         r.Used += use;
                         r.Allocations.Add((t, use));
-                        CommitInitialWh(r, t, use);
+                        ApplyToTrajectory(r, t, use);
                         headroomWh -= use;
                         chargedThisPeriod[t] += use;
                         gridImport[t] += use;
@@ -2060,19 +2101,9 @@ namespace IO.Swagger.Controllers
             //    limit, then curtail whatever's still unserved using the cheapest available
             //    curtailment capacity.
             //
-            // This used to be wrapped in a loop that artificially lowered `limit` well below what
-            // the caller actually configured, repeatedly, keeping whichever lower (fictitious)
-            // limit produced the lowest total cost - a crude way to use cheap flexibility beyond
-            // the strict minimum needed to respect the real limit. But because the shave loop
-            // always drains the cheapest resource first, pushing the limit artificially low just
-            // keeps feeding more deficit to a single resource; once curtailment gives it a cheap
-            // way to dispose of whatever's left unserved, the exploration has every incentive to
-            // push the limit absurdly low and let one resource plus curtailment handle everything,
-            // never actually calling on the rest of the fleet. Running once, at the real limit,
-            // guarantees every available resource is actually considered.
             var allocation = AllocateDayAhead(body.Demand, body.Tariff, periodHours, limit, dischargeResources, chargeResources, curtailResources, body.BalanceAssets);
 
-            while (false)
+            while (true)
             {
                 
                limit -= 1000;
