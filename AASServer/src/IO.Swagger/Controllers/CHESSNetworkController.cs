@@ -1368,7 +1368,6 @@ namespace IO.Swagger.Controllers
             public Double CostPerWh;
             public Double Used;
             public Double PowerMax;
-            public Double Available;
             // This resource's reading of the asset's SOC right now (period 0): the energy
             // currently stored (for a discharge resource) or the current headroom (for a charge
             // resource) - stored + headroom always equal the asset's own capacityMax. Used only to
@@ -1726,6 +1725,33 @@ namespace IO.Swagger.Controllers
                 }
             }
 
+            // Curtailment arbitrage: mirrors the discharge arbitrage pass just above - a
+            // curtailable load (e.g. an EV charger slowing its own draw) is worth cutting at any
+            // period where that's cheaper than importing, not only when genuinely unserved demand
+            // forces it (see the last-resort pass further below). Unlike discharge, a curtailed
+            // load has no storage behind it - no SOC trajectory to respect, and no exclusivity
+            // with charging to enforce (cutting one asset's own demand while another asset's
+            // battery charges in the same period is perfectly sensible, so this never sets
+            // dischargedThisPeriod). curtailResources is already sorted ascending by CostPerWh.
+            foreach (Int32 t in Enumerable.Range(0, periods).OrderByDescending(tt => tariff[tt]))
+            {
+                foreach (FlexResource r in curtailResources)
+                {
+                    if (gridImport[t] <= 0) break;
+                    if (r.Remaining <= 0 || t < r.EligibleStart || t > r.EligibleEnd) continue;
+                    if (r.CostPerWh >= tariff[t] / 1000.0) break;
+                    Double use = Math.Min(gridImport[t], r.Remaining);
+                    use = Math.Min(use, PowerHeadroomWh(r, t, periodHours));
+                    if (use <= 0) continue;
+                    r.Remaining -= use;
+                    r.Used += use;
+                    r.Allocations.Add((t, use));
+                    gridImport[t] -= use;
+                    totalCost -= tariff[t] / 1000.0 * use;
+                    totalCost += use * r.CostPerWh;
+                }
+            }
+
             // The "replenish obligation" bookkeeping below (remainingToReplenishByAsset/
             // toReplenish) only ever applies to non-SOC-tracked charge resources (EFDM-sourced
             // flexible loads, which have no SOC concept of their own) - it's a pre-SOC leftover
@@ -1830,10 +1856,12 @@ namespace IO.Swagger.Controllers
                 }
             }
 
-            // Last resort: whatever's still unserved after shave+replenish, bring in curtailment
-            // capacity (cheapest first) to cut it directly - it reduces demand the same way
-            // discharge reduces import, but with no storage behind it there's nothing to recharge
-            // afterwards, so it's independent of the balance logic above.
+            // Last resort: whatever curtailment capacity the arbitrage pass above didn't already
+            // use on cost merits, bring in anyway (cheapest first) for whatever's still unserved
+            // after shave+replenish - genuinely unmet demand is worth cutting even from a
+            // curtailment resource that wasn't individually cheaper than that period's tariff, as
+            // the alternative is leaving it unserved entirely. No storage behind it, so there's
+            // nothing to recharge afterwards and it's independent of the balance logic above.
             foreach (FlexResource r in curtailResources)
             {
                 for (Int32 t = 0; t < periods; t++)
@@ -2095,7 +2123,6 @@ namespace IO.Swagger.Controllers
                             Entry = entry,
                             Capacity = entry.capacityMax,
                             Remaining = entry.capacityMax,
-                            Available = entry.capacityMax,
                             InitialWh = entry.capacityMax * soc,
                             CostPerWh = CostPerWh(entry),
                             PowerMax = entry.powerMax,
@@ -2120,7 +2147,6 @@ namespace IO.Swagger.Controllers
                                 Entry = entry,
                                 Capacity = cap,
                                 Remaining = cap,
-                                Available = cap,
                                 CostPerWh = CostPerWh(entry),
                                 PowerMax = entry.powerMax,
                                 IsDischarge = true
@@ -2141,45 +2167,19 @@ namespace IO.Swagger.Controllers
             //    limit, then curtail whatever's still unserved using the cheapest available
             //    curtailment capacity.
             //
+            // This used to be wrapped in a loop that artificially lowered `limit` well below what
+            // the caller actually configured, repeatedly, keeping whichever lower (fictitious)
+            // limit produced the lowest total cost - a crude way to use cheap flexibility beyond
+            // the strict minimum needed to respect the real limit. But the shave phase has no cost
+            // check at all (it's a hard "stay under the limit" requirement, not a cost decision),
+            // so pushing the limit artificially low just forces unconditional discharge in periods
+            // that were never actually expensive - sometimes cheaper than the resource's own
+            // CostPerWh - burning through a SOC-tracked asset's limited trajectory capacity on
+            // low-value forced shaving instead of preserving it for genuine high-tariff arbitrage,
+            // which erodes real savings even when TotalCost looks monotonically non-increasing
+            // across iterations. Running once, at the real limit, guarantees every available
+            // resource is actually considered on its own cost merits.
             var allocation = AllocateDayAhead(body.Demand, body.Tariff, periodHours, limit, dischargeResources, chargeResources, curtailResources, body.BalanceAssets);
-
-            while (true)
-            {
-                
-               limit -= 1000;
-                
-                // 3) Shave every period where forecast demand exceeds the limit using the cheapest
-                //    available discharge capacity first, then replenish the energy used during the
-                //    cheapest-tariff periods that still have headroom under the limit.
-              
-                foreach (FlexResource fr in dischargeResources) 
-                {
-                    fr.Remaining = fr.Available;
-                    fr.Used = 0;
-                    fr.Allocations = new List<(Int32, Double)>();
-                }
-                foreach (FlexResource fr in chargeResources)  
-                {
-                    fr.Remaining = fr.Available;
-                    fr.Used = 0;
-                    fr.Allocations = new List<(Int32, Double)>();
-                }
-                foreach (FlexResource fr in curtailResources)  
-                {
-                    fr.Remaining = fr.Available;
-                    fr.Used = 0;
-                    fr.Allocations = new List<(Int32, Double)>();
-                }
-                var nextAllocation = AllocateDayAhead(body.Demand, body.Tariff, periodHours, limit, dischargeResources, chargeResources, curtailResources, body.BalanceAssets);
-                Console.WriteLine("Cost " + nextAllocation.TotalCost);
-                if (nextAllocation.TotalCost <= allocation.TotalCost &&  nextAllocation.Unserved.Sum() <= 0 && limit > 1000)
-                {
-                    allocation = nextAllocation;
-                    
-                } else break;
-                
-
-            }
             // 4) Build the concrete per-CHESS schedule from the allocations above, merging
             //    consecutive periods allocated to the same resource into a single window.
             List<CHESSStatus> schedules = BuildSchedules(dischargeResources.Concat(chargeResources).Concat(curtailResources), periodHours, recurrence, anchorHour);
