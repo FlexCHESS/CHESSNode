@@ -1363,6 +1363,13 @@ namespace IO.Swagger.Controllers
             public String ChessId;
             public IoT.Services.ChessStatus Entry;
             public Boolean IsDischarge;
+            // Curtailment reduces import the same way discharge does (IsDischarge is true for
+            // both), but it's a one-way demand cut with no storage behind it - no SOC trajectory,
+            // no recharge obligation, and (see RunAllocationPass) no exclusivity with charging in
+            // the same period. Distinguishes it from genuine discharge wherever that physical
+            // difference actually matters, while still letting both compete on cost together for
+            // which one covers a given deficit or arbitrage opportunity first.
+            public Boolean IsCurtailment;
             public Double Remaining;
             public Double Capacity;
             public Double CostPerWh;
@@ -1688,6 +1695,17 @@ namespace IO.Swagger.Controllers
             }
             Boolean HasSoc(FlexResource r) => storageByAsset.ContainsKey(r.ChessId ?? "");
 
+            // Discharge and curtailment both reduce grid import, so both compete for the same
+            // deficit (shave) and the same arbitrage opportunity on equal footing, cheapest first
+            // - "which type of resource" shouldn't determine priority, only cost should. Without
+            // this, shave only ever looked at dischargeResources, so for every period with a
+            // genuine deficit it reached straight for the (usually pricier) battery first,
+            // regardless of whether free curtailment capacity could have covered the exact same
+            // deficit for nothing - curtailment only got a look-in afterwards, once the battery
+            // (and the grid-import accounting) had already claimed whatever it could. Re-sorted
+            // once here since the two lists are independently cost-sorted already.
+            List<FlexResource> deficitResources = dischargeResources.Concat(curtailResources).OrderBy(r => r.CostPerWh).ToList();
+
             // Establishes the baseline (no flexibility at all) cost/import once - pure function of
             // demand/tariff, unaffected by anything below - and seeds gridImport at that baseline
             // so the shave and arbitrage phases inside the cycle loop can both draw it down by the
@@ -1722,15 +1740,16 @@ namespace IO.Swagger.Controllers
                 anyAllocatedThisCycle = false;
 
                 // Shave: cover genuine deficit (demand over the limit) using the cheapest eligible
-                // discharge resource first - a hard constraint (the limit must not be exceeded if
-                // at all avoidable), not a cost decision, so it runs regardless of tariff and
-                // ignores CostPerWh entirely, unlike arbitrage below. Excludes any period a
-                // previous cycle already charged in, same reasoning as arbitrage's own guard just
-                // below.
+                // resource first - discharge or curtailment, whichever is actually cheaper - a
+                // hard constraint (the limit must not be exceeded if at all avoidable), not a cost
+                // decision, so it runs regardless of tariff and ignores CostPerWh for the
+                // *decision* of whether to act, only for ordering which resource goes first.
+                // Excludes any period a previous cycle already charged in, same reasoning as
+                // arbitrage's own guard just below.
                 foreach (Int32 t in Enumerable.Range(0, periods).Where(tt => chargedThisPeriod[tt] <= 0))
                 {
                     Double deficitWh = Math.Max(0, gridImport[t] - limit * periodHours);
-                    foreach (FlexResource r in dischargeResources)
+                    foreach (FlexResource r in deficitResources)
                     {
                         if (deficitWh <= 0) break;
                         if (r.Remaining <= 0 || t < r.EligibleStart || t > r.EligibleEnd) continue;
@@ -1738,7 +1757,7 @@ namespace IO.Swagger.Controllers
                         use = Math.Min(use, PowerHeadroomWh(r, t, periodHours));
                         use = Math.Min(use, MaxDischargeWh(r, t));
                         if (use <= 0) continue;
-                        if (balanced)
+                        if (balanced && !r.IsCurtailment)
                         {
                             Double cap = remainingBalancedDischargeCap.TryGetValue(r.ChessId ?? "", out Double c) ? c : 0;
                             use = Math.Min(use, cap);
@@ -1753,8 +1772,8 @@ namespace IO.Swagger.Controllers
                         gridImport[t] -= use;
                         totalCost -= tariff[t] / 1000.0 * use;
                         totalCost += use * r.CostPerWh;
-                        dischargedThisPeriod[t] = true;
-                        if (balanced) remainingBalancedDischargeCap[r.ChessId ?? ""] -= use;
+                        if (!r.IsCurtailment) dischargedThisPeriod[t] = true;
+                        if (balanced && !r.IsCurtailment) remainingBalancedDischargeCap[r.ChessId ?? ""] -= use;
                         if (use > cycleEpsilonWh) anyAllocatedThisCycle = true;
                     }
                 }
@@ -1762,29 +1781,32 @@ namespace IO.Swagger.Controllers
                 // Arbitrage: the shave above only covers genuine deficit (demand over the limit) -
                 // but any period where demand is already under the limit, or a deficit period
                 // already shaved down to it, can still have import displaced further whenever a
-                // resource is cheaper than that period's tariff (currency/kWh, or gCO2/kWh for
-                // "Minimise carbon" - the comparison holds either way). That's a real saving beyond
-                // what the hard limit strictly requires, so it's always worth taking. Process
-                // periods priciest-tariff-first (maximise savings per Wh of scarce resource) and
-                // resources cheapest-first (as elsewhere) - dischargeResources is already sorted
-                // ascending by CostPerWh, so once one resource isn't profitable in a period, no
-                // later (pricier) one will be either. Excludes any period a previous cycle already
-                // charged in (chargedThisPeriod persists across cycles, same as
-                // dischargedThisPeriod does for the replenish side below) - a later cycle
-                // rediscovering that same period as a discharge opportunity would mean buying and
-                // immediately selling back the same hour's energy, never a sensible outcome.
-                foreach (Int32 t in Enumerable.Range(0, periods).Where(tt => chargedThisPeriod[tt] <= 0).OrderByDescending(tt => tariff[tt]))
+                // resource (discharge or curtailment - whichever is cheaper) is cheaper than that
+                // period's tariff (currency/kWh, or gCO2/kWh for "Minimise carbon" - the comparison
+                // holds either way). That's a real saving beyond what the hard limit strictly
+                // requires, so it's always worth taking. Process periods priciest-tariff-first
+                // (maximise savings per Wh of scarce resource) and resources cheapest-first (as
+                // elsewhere) - deficitResources is already sorted ascending by CostPerWh, so once
+                // one resource isn't profitable in a period, no later (pricier) one will be either,
+                // regardless of type. A period a previous cycle already charged in is off-limits to
+                // discharge (chargedThisPeriod persists across cycles, same as dischargedThisPeriod
+                // does for the replenish side below - a later cycle rediscovering that same period
+                // as a discharge opportunity would mean buying and immediately selling back the
+                // same hour's energy, never a sensible outcome) but not to curtailment, which has
+                // no such conflict with charging.
+                foreach (Int32 t in Enumerable.Range(0, periods).OrderByDescending(tt => tariff[tt]))
                 {
-                    foreach (FlexResource r in dischargeResources)
+                    foreach (FlexResource r in deficitResources)
                     {
                         if (gridImport[t] <= 0) break;
+                        if (!r.IsCurtailment && chargedThisPeriod[t] > 0) continue;
                         if (r.Remaining <= 0 || t < r.EligibleStart || t > r.EligibleEnd) continue;
                         if (r.CostPerWh >= tariff[t] / 1000.0) break;
                         Double use = Math.Min(gridImport[t], r.Remaining);
                         use = Math.Min(use, PowerHeadroomWh(r, t, periodHours));
                         use = Math.Min(use, MaxDischargeWh(r, t));
                         if (use <= 0) continue;
-                        if (balanced)
+                        if (balanced && !r.IsCurtailment)
                         {
                             Double cap = remainingBalancedDischargeCap.TryGetValue(r.ChessId ?? "", out Double c) ? c : 0;
                             use = Math.Min(use, cap);
@@ -1798,37 +1820,8 @@ namespace IO.Swagger.Controllers
                         gridImport[t] -= use;
                         totalCost -= tariff[t] / 1000.0 * use;
                         totalCost += use * r.CostPerWh;
-                        dischargedThisPeriod[t] = true;
-                        if (balanced) remainingBalancedDischargeCap[r.ChessId ?? ""] -= use;
-                        if (use > cycleEpsilonWh) anyAllocatedThisCycle = true;
-                    }
-                }
-
-                // Curtailment arbitrage: mirrors the discharge arbitrage pass just above - a
-                // curtailable load (e.g. an EV charger slowing its own draw) is worth cutting at
-                // any period where that's cheaper than importing, not only when genuinely unserved
-                // demand forces it (see the last-resort pass further below). Unlike discharge, a
-                // curtailed load has no storage behind it - no SOC trajectory to respect, and no
-                // exclusivity with charging to enforce (cutting one asset's own demand while
-                // another asset's battery charges in the same period is perfectly sensible, so
-                // this never sets dischargedThisPeriod). curtailResources is already sorted
-                // ascending by CostPerWh.
-                foreach (Int32 t in Enumerable.Range(0, periods).OrderByDescending(tt => tariff[tt]))
-                {
-                    foreach (FlexResource r in curtailResources)
-                    {
-                        if (gridImport[t] <= 0) break;
-                        if (r.Remaining <= 0 || t < r.EligibleStart || t > r.EligibleEnd) continue;
-                        if (r.CostPerWh >= tariff[t] / 1000.0) break;
-                        Double use = Math.Min(gridImport[t], r.Remaining);
-                        use = Math.Min(use, PowerHeadroomWh(r, t, periodHours));
-                        if (use <= 0) continue;
-                        r.Remaining -= use;
-                        r.Used += use;
-                        r.Allocations.Add((t, use));
-                        gridImport[t] -= use;
-                        totalCost -= tariff[t] / 1000.0 * use;
-                        totalCost += use * r.CostPerWh;
+                        if (!r.IsCurtailment) dischargedThisPeriod[t] = true;
+                        if (balanced && !r.IsCurtailment) remainingBalancedDischargeCap[r.ChessId ?? ""] -= use;
                         if (use > cycleEpsilonWh) anyAllocatedThisCycle = true;
                     }
                 }
@@ -1974,12 +1967,12 @@ namespace IO.Swagger.Controllers
 
             for (Int32 t = 0; t < periods; t++) unserved[t] = Math.Max(0, gridImport[t] - limit * periodHours);
 
-            // Last resort: whatever curtailment capacity the arbitrage pass above didn't already
-            // use on cost merits, bring in anyway (cheapest first) for whatever's still unserved
-            // after shave+replenish - genuinely unmet demand is worth cutting even from a
-            // curtailment resource that wasn't individually cheaper than that period's tariff, as
-            // the alternative is leaving it unserved entirely. No storage behind it, so there's
-            // nothing to recharge afterwards and it's independent of the balance logic above.
+            // Last resort: shave above already tries curtailment alongside discharge for every
+            // genuine deficit (see deficitResources), so this should rarely find anything left to
+            // do - it exists for whatever's still unserved despite that, bringing in curtailment
+            // capacity regardless of cost (cheapest first) since the alternative is leaving it
+            // unserved entirely. No storage behind it, so there's nothing to recharge afterwards
+            // and it's independent of the balance logic above.
             foreach (FlexResource r in curtailResources)
             {
                 for (Int32 t = 0; t < periods; t++)
@@ -2296,7 +2289,18 @@ namespace IO.Swagger.Controllers
                                 Remaining = cap,
                                 CostPerWh = CostPerWh(entry),
                                 PowerMax = entry.powerMax,
-                                IsDischarge = true
+                                IsDischarge = true,
+                                IsCurtailment = true,
+                                // Curtailment is an immediate demand-response action (e.g. "pause
+                                // this EV charger now"), not something that can be pre-committed to
+                                // for an arbitrary future hour of the day-ahead plan - by the time
+                                // that hour arrives, the decision needs to be made fresh against
+                                // then-current conditions. So it's only ever eligible for period 0,
+                                // the interval immediately following planStart/"now" (see anchorHour
+                                // above). Every later period must cover its own deficit from
+                                // discharge instead.
+                                EligibleStart = 0,
+                                EligibleEnd = 0
                             };
                             curtailResources.Add(r);
                         }
