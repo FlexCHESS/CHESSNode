@@ -2087,7 +2087,14 @@ namespace IO.Swagger.Controllers
                 foreach (var w in sorted)
                 {
                     Double wh = Double.Parse(w.Window.capacity);
-                    if (current != null && w.StartPeriod <= currentEndPeriod + 1)
+                    // Period-adjacent alone isn't enough: BuildSchedules already split its own runs
+                    // at a day boundary (see its own crossesMidnight check), and merging straight
+                    // back across that same boundary here would undo it - reintroducing exactly the
+                    // "looks like one window discharging far more than SOC allows" display bug that
+                    // split was added to fix.
+                    Boolean crossesMidnight = current != null
+                        && DayIndex(anchorHour, w.StartPeriod, periodHours) > DayIndex(anchorHour, currentEndPeriod, periodHours);
+                    if (current != null && w.StartPeriod <= currentEndPeriod + 1 && !crossesMidnight)
                     {
                         currentEndPeriod = Math.Max(currentEndPeriod, w.EndPeriod);
                         currentWh += wh;
