@@ -974,6 +974,11 @@ namespace IO.Swagger.Controllers
 
                     foreach (ChessStatus currentStatus in currentState.status)
                     {
+
+                            currentStatus.powerMax = 22000;
+                            if (currentStatus.capacity != null)
+                                currentStatus.capacityMax = Double.Parse(currentStatus.capacity);
+                        
                             if (currentStatus.status.ToLower().Contains("force"))
                             {
 
@@ -989,6 +994,7 @@ namespace IO.Swagger.Controllers
                                 Double efficiency = 1;
                                 Double power20 = 0;
                                 Double minSoC = 0;
+                                Double soc = 0;
                                 String batteryType = "";
 
                                 if (dtData != null && dtData.Length > 0)
@@ -1027,8 +1033,8 @@ namespace IO.Swagger.Controllers
                                 
                                 if (dtData != null && dtData.Length > 0)
                                 {
-                                    minSoC = dtLookup(dtData, "minSoC");      
-                                
+                                    minSoC = dtLookup(dtData, "minSoC");                                      
+                                    soc = dtLookup(dtData, "stateOfCharge");
 
                                 } else
                                     Console.WriteLine("Cannot get battery state data from DT");
@@ -1062,20 +1068,25 @@ namespace IO.Swagger.Controllers
                                     
                                 
                             
-                                
+                                currentState.currentStatus = soc.ToString();
                                 currentStatus.capacityMax = availableCapacity;
+                                //currentStatus.capacity = availableCapacity.ToString();
                                 currentStatus.powerMax = maxPower;
-                                
                 
                                 currentStatus.cycleCost =  cycleCost( availableCapacity/maxEnergy, minSoC/100, batteryType, power20/maxPower );
                                 currentStatus.cycleCarbon =  cycleCarbon( availableCapacity/maxEnergy, minSoC/100, batteryType, power20/maxPower );
                                 currentStatus.cycleCostUnit = "€/kWh";
                                 currentStatus.cycleCarbonUnit = "g/kWh";
                                 currentStatus.probability =  availableCapacity / maxEnergy;
+                                if (currentStatus.status.ToLower().Contains("discharge"))
+                                    currentStatus.priority  = 1;
+                                else
+                                    currentStatus.priority = 0;
 
-                             
-
-                            } 
+                            } else {
+                                 currentStatus.cycleCost = 1;
+                                 currentStatus.priority = 2;
+                            }
                             
                     }
                     //if (res.IndexOf(currentState) < 0)
@@ -1087,61 +1098,7 @@ namespace IO.Swagger.Controllers
                 }  
  
             }
-            // now calculate the priority levels 
-            Int32[] ranks = new Int32[res.Count];
-            for (int i=0; i<res.Count; i++)
-            {
-                Double maxProb = Double.MaxValue;
-                Int32 maxIndex = 0;
-                foreach (CHESS resState in res)
-                {
-                    Double totalProb = 0;
-                    Int32 probCount = 0;
-                    foreach (ChessStatus resStatus in resState.status)
-                    {
-                    
-                            totalProb += resStatus.cycleCost; 
-                            probCount ++;
-                        
-                    }
-
-                    // rank based on probability order
-                    if (totalProb/probCount < maxProb)
-                    {
-                        int j=0;
-                        for (j=0; j<i; j++)
-                        {
-                            if (ranks[j] ==  res.IndexOf(resState))
-                                break;
-                        }
-                        if (j==i)
-                        {
-                            maxIndex = res.IndexOf(resState);
-                            maxProb = totalProb/probCount;
-                        }
-                    }
-
-                }
-                ranks[i] = maxIndex;
-                Console.WriteLine("Rank " + i + " is "  + maxIndex);
-            }
-            Int32 count = 0;
-            Int32 level = 0;
-            // now assign the priority levels
-            for (int i=0; i<res.Count; i++)
-            {
-                foreach (ChessStatus resStatus in res[ranks[i]].status)
-                {
-                    resStatus.priority = level;
-                }
-                count++; 
-                if (count > res.Count/10)
-                {
-                    count = 0;
-                    level++;
-                }
-            
-            }
+  
    
             
 
