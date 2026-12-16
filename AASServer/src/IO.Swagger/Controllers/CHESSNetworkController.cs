@@ -1503,6 +1503,20 @@ namespace IO.Swagger.Controllers
                 kv => kv.Key,
                 kv => chargeCapByAsset.TryGetValue(kv.Key, out Double chargeCap) ? Math.Min(kv.Value, chargeCap) : Double.PositiveInfinity);
 
+            // A SOC-tracked asset (one with a real current-SOC reading - see FlexResource.InitialWh)
+            // doesn't need this "net charge must equal net discharge" balance at all: its own SOC
+            // trajectory (enforced inside RunAllocationPass) already keeps it physically isolated
+            // from every other asset and bounded to its own nameplate capacity, with no requirement
+            // that it end the day exactly where it started. Tightening its cap to match a charge
+            // shortfall below would just reimpose the same "charge no more than you discharged"
+            // restriction the trajectory was built to replace, so it's left uncapped here instead -
+            // same as a one-directional asset with nothing to balance against.
+            HashSet<String> socTrackedAssetIds = new HashSet<String>(
+                dischargeResources.Concat(chargeResources)
+                    .Where(r => !Double.IsPositiveInfinity(r.InitialWh))
+                    .Select(r => r.ChessId ?? ""));
+            foreach (String assetId in socTrackedAssetIds) cap[assetId] = Double.PositiveInfinity;
+
             const Double epsilonWh = 0.01;
             var pass = RunAllocationPass(demand, tariff, periodHours, limit, dischargeResources, chargeResources, curtailResources, cap);
             for (Int32 iteration = 0; iteration < 20; iteration++)
@@ -1519,7 +1533,7 @@ namespace IO.Swagger.Controllers
                     // construction above), so leave it uncapped rather than let a "shortfall" of
                     // exactly its own full discharge (it has nowhere to recharge it) tighten the
                     // cap back down to zero on the next iteration.
-                    if (!chargeCapByAsset.ContainsKey(assetId)) continue;
+                    if (!chargeCapByAsset.ContainsKey(assetId) || socTrackedAssetIds.Contains(assetId)) continue;
                     Double usedCharge = usedChargeByAsset.TryGetValue(assetId, out Double uc) ? uc : 0;
                     if (usedDischargeByAsset[assetId] - usedCharge > epsilonWh)
                     {
@@ -1633,6 +1647,7 @@ namespace IO.Swagger.Controllers
                 Double signedUse = r.IsDischarge ? -use : use;
                 for (Int32 tt = t; tt < periods; tt++) trajectory[tt] += signedUse;
             }
+            Boolean HasSoc(FlexResource r) => storageByAsset.ContainsKey(r.ChessId ?? "");
 
             for (Int32 t = 0; t < periods; t++)
             {
@@ -1711,19 +1726,28 @@ namespace IO.Swagger.Controllers
                 }
             }
 
-            // Non-balanced: a single shared pool - any charge resource may repay any asset's
-            // discharge. Balanced: one pool per asset, seeded with exactly what that asset used
-            // above, so its own charge resources can only ever recharge its own discharge. Each
-            // asset's own total (day-long) recharge is already bounded to its own total discharge
-            // by remainingToReplenishByAsset below - that's the real physical constraint, so there
-            // is no separate chronological "charge can't happen before its own discharge that same
-            // day" check: plenty of real templates (e.g. a battery that charges overnight then
-            // discharges at the morning and evening peaks) legitimately charge before they
-            // discharge, and a per-period ordering check would zero those out entirely.
+            // The "replenish obligation" bookkeeping below (remainingToReplenishByAsset/
+            // toReplenish) only ever applies to non-SOC-tracked charge resources (EFDM-sourced
+            // flexible loads, which have no SOC concept of their own) - it's a pre-SOC leftover
+            // that caps charging at exactly what was discharged, which is wrong for a SOC-tracked
+            // asset: once it's discharged, "no more than what came out" is no longer its real
+            // headroom - its own trajectory (MaxChargeWh, enforced in the SOC pass just below) is
+            // already the correct, tighter-when-it-needs-to-be physical cap, so a SOC-tracked
+            // asset's discharge is excluded from this pool entirely rather than obliging anyone
+            // (itself included) to buy it back one-for-one.
+            //
+            // Non-balanced: a single shared pool - any non-SOC charge resource may repay any
+            // non-SOC asset's discharge. Balanced: one pool per asset, seeded with exactly what
+            // that asset used above, so its own charge resources can only ever recharge its own
+            // discharge. There is no separate chronological "charge can't happen before its own
+            // discharge that same day" check: plenty of real templates (e.g. a battery that
+            // charges overnight then discharges at the morning and evening peaks) legitimately
+            // charge before they discharge, and a per-period ordering check would zero those out
+            // entirely.
             Dictionary<String, Double> remainingToReplenishByAsset = balanced
-                ? dischargeResources.GroupBy(r => r.ChessId ?? "").ToDictionary(g => g.Key, g => g.Sum(r => r.Used))
+                ? dischargeResources.Where(r => !HasSoc(r)).GroupBy(r => r.ChessId ?? "").ToDictionary(g => g.Key, g => g.Sum(r => r.Used))
                 : null;
-            Double toReplenish = balanced ? remainingToReplenishByAsset.Values.Sum() : dischargeResources.Sum(r => r.Used);
+            Double toReplenish = balanced ? remainingToReplenishByAsset.Values.Sum() : dischargeResources.Where(r => !HasSoc(r)).Sum(r => r.Used);
 
             IEnumerable<Int32> cheapestPeriodsFirst = Enumerable.Range(0, periods)
                 .Where(t => demand[t] < limit && !dischargedThisPeriod[t])
@@ -1731,30 +1755,46 @@ namespace IO.Swagger.Controllers
 
             foreach (Int32 t in cheapestPeriodsFirst)
             {
-                // Unbalanced has one shared target for the whole fleet, so once it's met there's
-                // nothing left for anyone to do. Balanced still needs to visit every period even
-                // once every tracked asset's own target is met, in case a charge-only asset (pass
-                // 2 below) has leftover capacity worth using.
-                if (!balanced && toReplenish <= 0) break;
                 Double headroomWh = (limit - demand[t]) * periodHours - chargedThisPeriod[t];
 
-                // Pass 1: resources actually repaying a tracked balanced asset's own discharge (or,
-                // when unbalanced, any charge resource against the single shared pool) - capped by
-                // that asset's (or the fleet's) own remaining target, so a charge-only asset in
-                // pass 2 can never crowd out an asset that's still trying to recharge what it
-                // discharged.
+                // SOC-tracked resources charge purely against their own asset's trajectory - no
+                // replenish obligation, no competing with (or counting against) any other asset's
+                // pool, since each asset's own trajectory already keeps it physically isolated.
                 foreach (FlexResource r in chargeResources)
                 {
-                    if (toReplenish <= 0 || headroomWh <= 0) break;
+                    if (headroomWh <= 0) break;
+                    if (!HasSoc(r)) continue;
                     if (r.Remaining <= 0 || t < r.EligibleStart || t > r.EligibleEnd) continue;
-                    if (balanced && !remainingToReplenishByAsset.ContainsKey(r.ChessId ?? "")) continue; // handled in pass 2
-                    Double assetCap = balanced ? remainingToReplenishByAsset[r.ChessId ?? ""] : toReplenish;
-                    Double use = new[] { headroomWh, r.Remaining, toReplenish, assetCap, PowerHeadroomWh(r, t, periodHours), MaxChargeWh(r, t) }.Min();
+                    Double use = new[] { headroomWh, r.Remaining, PowerHeadroomWh(r, t, periodHours), MaxChargeWh(r, t) }.Min();
                     if (use <= 0) continue;
                     r.Remaining -= use;
                     r.Used += use;
                     r.Allocations.Add((t, use));
                     ApplyToTrajectory(r, t, use);
+                    headroomWh -= use;
+                    chargedThisPeriod[t] += use;
+                    gridImport[t] += use;
+                    totalCost += use * r.CostPerWh;
+                    totalCost += tariff[t] / 1000.0 * use;
+                }
+
+                // Pass 1: non-SOC resources actually repaying a tracked balanced asset's own
+                // discharge (or, when unbalanced, any non-SOC charge resource against the single
+                // shared pool) - capped by that asset's (or the fleet's) own remaining target, so
+                // a charge-only asset in pass 2 can never crowd out an asset that's still trying
+                // to recharge what it discharged.
+                foreach (FlexResource r in chargeResources)
+                {
+                    if (toReplenish <= 0 || headroomWh <= 0) break;
+                    if (HasSoc(r)) continue; // handled in the SOC pass above
+                    if (r.Remaining <= 0 || t < r.EligibleStart || t > r.EligibleEnd) continue;
+                    if (balanced && !remainingToReplenishByAsset.ContainsKey(r.ChessId ?? "")) continue; // handled in pass 2
+                    Double assetCap = balanced ? remainingToReplenishByAsset[r.ChessId ?? ""] : toReplenish;
+                    Double use = new[] { headroomWh, r.Remaining, toReplenish, assetCap, PowerHeadroomWh(r, t, periodHours) }.Min();
+                    if (use <= 0) continue;
+                    r.Remaining -= use;
+                    r.Used += use;
+                    r.Allocations.Add((t, use));
                     headroomWh -= use;
                     toReplenish -= use;
                     if (balanced) remainingToReplenishByAsset[r.ChessId ?? ""] -= use;
@@ -1764,23 +1804,23 @@ namespace IO.Swagger.Controllers
                     totalCost += tariff[t] / 1000.0 * use;
                 }
 
-                // Pass 2 (balanced only): charge-only assets - nothing of their own to repay, so
-                // let them use whatever headroom the tracked assets above didn't need, same as
-                // they'd use unbalanced, without competing against (or counting against) anyone
-                // else's recharge target.
+                // Pass 2 (balanced only): non-SOC charge-only assets - nothing of their own to
+                // repay, so let them use whatever headroom the tracked assets above didn't need,
+                // same as they'd use unbalanced, without competing against (or counting against)
+                // anyone else's recharge target.
                 if (balanced)
                 {
                     foreach (FlexResource r in chargeResources)
                     {
                         if (headroomWh <= 0) break;
+                        if (HasSoc(r)) continue; // handled in the SOC pass above
                         if (r.Remaining <= 0 || t < r.EligibleStart || t > r.EligibleEnd) continue;
                         if (remainingToReplenishByAsset.ContainsKey(r.ChessId ?? "")) continue; // handled in pass 1
-                        Double use = new[] { headroomWh, r.Remaining, PowerHeadroomWh(r, t, periodHours), MaxChargeWh(r, t) }.Min();
+                        Double use = new[] { headroomWh, r.Remaining, PowerHeadroomWh(r, t, periodHours) }.Min();
                         if (use <= 0) continue;
                         r.Remaining -= use;
                         r.Used += use;
                         r.Allocations.Add((t, use));
-                        ApplyToTrajectory(r, t, use);
                         headroomWh -= use;
                         chargedThisPeriod[t] += use;
                         gridImport[t] += use;
