@@ -1667,62 +1667,75 @@ namespace IO.Swagger.Controllers
             }
             Boolean HasSoc(FlexResource r) => storageByAsset.ContainsKey(r.ChessId ?? "");
 
+            // Establishes the baseline (no flexibility at all) cost/import once - pure function of
+            // demand/tariff, unaffected by anything below - and seeds gridImport at that baseline
+            // so the shave and arbitrage phases inside the cycle loop can both draw it down by the
+            // same incremental "subtract the cost of what's no longer imported, add the cost of
+            // the resource that replaced it" pattern, rather than shave computing its own
+            // standalone importWh/unserved the way it used to.
             for (Int32 t = 0; t < periods; t++)
             {
                 Double baselineWh = demand[t] * periodHours;
                 baselineCost += tariff[t] / 1000.0 * baselineWh;
-
-                Double deficitWh = Math.Max(0, demand[t] - limit) * periodHours;
-                Double servedWh = 0;
-
-                foreach (FlexResource r in dischargeResources)
-                {
-                    if (deficitWh <= 0) break;
-                    if (r.Remaining <= 0 || t < r.EligibleStart || t > r.EligibleEnd) continue;
-                    Double use = Math.Min(deficitWh, r.Remaining);
-                    use = Math.Min(use, PowerHeadroomWh(r, t, periodHours));
-                    use = Math.Min(use, MaxDischargeWh(r, t));
-                    if (use <= 0) continue;
-                    if (balanced)
-                    {
-                        Double cap = remainingBalancedDischargeCap.TryGetValue(r.ChessId ?? "", out Double c) ? c : 0;
-                        use = Math.Min(use, cap);
-                        if (use <= 0) continue;
-                    }
-                    r.Remaining -= use;
-                    r.Used += use;
-                    r.Allocations.Add((t, use));
-                    ApplyToTrajectory(r, t, use);
-                    deficitWh -= use;
-                    servedWh += use;
-                    totalCost += use * r.CostPerWh;
-                    dischargedThisPeriod[t] = true;
-                    if (balanced) remainingBalancedDischargeCap[r.ChessId ?? ""] -= use;
-                }
-
-                Double importWh = baselineWh - servedWh;
-                gridImport[t] = importWh;
-                unserved[t] = Math.Max(0, importWh - limit * periodHours);
-                totalCost += tariff[t] / 1000.0 * importWh;
+                gridImport[t] = baselineWh;
+                totalCost += tariff[t] / 1000.0 * baselineWh;
             }
 
-            // Arbitrage discharge, curtailment arbitrage, and replenish/charge below all act on
-            // whatever the CURRENT trajectory happens to be - a charge in one cycle can free up
-            // (or create) new discharge headroom for a later cycle, and a discharge can likewise
-            // free up new charge headroom, so a single pass through all three only ever finds "one
-            // cycle" of charge/discharge. Repeating the three together until a cycle makes no
-            // further allocation (or a generous iteration cap) lets the allocator discover genuine
-            // multi-cycle use of an asset's capacity within the day - e.g. charge overnight,
-            // discharge the morning peak, charge again midday, discharge the evening peak - rather
-            // than stopping after the first pair. The shave phase above isn't repeated here: it's
-            // a one-time hard-constraint sweep (genuine deficit against the real limit), not an
-            // open-ended profit search.
+            // Shave, arbitrage discharge, curtailment arbitrage, and replenish/charge below all
+            // act on whatever the CURRENT trajectory happens to be - a charge in one cycle can
+            // free up (or create) new discharge headroom for a later cycle (including for shave's
+            // own hard-constraint deficit, not just arbitrage's profit-seeking one), and a
+            // discharge can likewise free up new charge headroom, so a single pass through all
+            // four only ever finds "one cycle" of charge/discharge. Repeating them together until
+            // a cycle makes no further allocation (or a generous iteration cap) lets the allocator
+            // discover genuine multi-cycle use of an asset's capacity within the day - e.g. charge
+            // overnight, discharge the morning peak, charge again midday, discharge the evening
+            // peak - rather than stopping after the first pair, and lets a sufficiently large
+            // deficit draw on more of an asset's capacity than its starting SOC alone would allow,
+            // same as a profit-seeking discharge already can.
             const Double cycleEpsilonWh = 1e-6;
             Boolean anyAllocatedThisCycle = true;
             Double finalToReplenish = 0;
             for (Int32 cycle = 0; cycle < periods && anyAllocatedThisCycle; cycle++)
             {
                 anyAllocatedThisCycle = false;
+
+                // Shave: cover genuine deficit (demand over the limit) using the cheapest eligible
+                // discharge resource first - a hard constraint (the limit must not be exceeded if
+                // at all avoidable), not a cost decision, so it runs regardless of tariff and
+                // ignores CostPerWh entirely, unlike arbitrage below. Excludes any period a
+                // previous cycle already charged in, same reasoning as arbitrage's own guard just
+                // below.
+                foreach (Int32 t in Enumerable.Range(0, periods).Where(tt => chargedThisPeriod[tt] <= 0))
+                {
+                    Double deficitWh = Math.Max(0, gridImport[t] - limit * periodHours);
+                    foreach (FlexResource r in dischargeResources)
+                    {
+                        if (deficitWh <= 0) break;
+                        if (r.Remaining <= 0 || t < r.EligibleStart || t > r.EligibleEnd) continue;
+                        Double use = Math.Min(deficitWh, r.Remaining);
+                        use = Math.Min(use, PowerHeadroomWh(r, t, periodHours));
+                        use = Math.Min(use, MaxDischargeWh(r, t));
+                        if (use <= 0) continue;
+                        if (balanced)
+                        {
+                            Double cap = remainingBalancedDischargeCap.TryGetValue(r.ChessId ?? "", out Double c) ? c : 0;
+                            use = Math.Min(use, cap);
+                            if (use <= 0) continue;
+                        }
+                        r.Remaining -= use;
+                        r.Used += use;
+                        r.Allocations.Add((t, use));
+                        ApplyToTrajectory(r, t, use);
+                        deficitWh -= use;
+                        gridImport[t] -= use;
+                        totalCost -= tariff[t] / 1000.0 * use;
+                        totalCost += use * r.CostPerWh;
+                        dischargedThisPeriod[t] = true;
+                        if (balanced) remainingBalancedDischargeCap[r.ChessId ?? ""] -= use;
+                        if (use > cycleEpsilonWh) anyAllocatedThisCycle = true;
+                    }
+                }
 
                 // Arbitrage: the shave above only covers genuine deficit (demand over the limit) -
                 // but any period where demand is already under the limit, or a deficit period
@@ -1932,6 +1945,8 @@ namespace IO.Swagger.Controllers
 
                 finalToReplenish = toReplenish;
             }
+
+            for (Int32 t = 0; t < periods; t++) unserved[t] = Math.Max(0, gridImport[t] - limit * periodHours);
 
             // Last resort: whatever curtailment capacity the arbitrage pass above didn't already
             // use on cost merits, bring in anyway (cheapest first) for whatever's still unserved
