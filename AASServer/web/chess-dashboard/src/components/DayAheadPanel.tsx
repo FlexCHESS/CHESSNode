@@ -466,7 +466,18 @@ export function DayAheadPanel({ capabilities, statusProfiles, onDispatched }: Pr
       const bufferWh = Math.max(0, p.demand - realDemand) * periodHours;
       totalBufferWh += bufferWh;
       totalRealDemandWh += realDemand * periodHours;
-      baselineUnservedWh += Math.max(0, realDemand - result.limit) * periodHours;
+      // Baseline must be "what would have gone unserved with no flexibility at
+      // all, against the SAME (possibly overprovision-scaled) curve the
+      // schedule actually ran against" - p.demand, not realDemand - to stay on
+      // exactly the same basis as predictedRisk's own numerator
+      // (result.unservedEnergy, likewise computed by the backend against
+      // p.demand/effectiveDemand, not the real forecast). Using realDemand
+      // here instead compared the no-flexibility case against an easier,
+      // unscaled profile than the with-flexibility case was ever tested
+      // against, so baseline risk read as lower than predicted risk almost by
+      // construction whenever overprovisionFactor != 1, independent of
+      // whether flexibility actually helped.
+      baselineUnservedWh += Math.max(0, p.demand - result.limit) * periodHours;
       return bufferWh;
     });
     const denominator = totalBufferWh > 0 ? totalBufferWh : totalRealDemandWh;
